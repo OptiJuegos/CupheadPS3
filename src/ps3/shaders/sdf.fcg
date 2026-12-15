@@ -1,0 +1,13 @@
+// TextMesh Pro's distance-field text: the atlas alpha around 0.5, the vertex colour. Premultiplied.
+void main(
+    float4 v_color : COLOR0,
+    float2 v_uv : TEXCOORD0,
+    float4 v_blend : TEXCOORD1,
+    uniform sampler2D tex : TEXUNIT0,
+    out float4 o_color : COLOR)
+{
+    float d = tex2D(tex, v_uv).a;
+    float4 c = v_color * v_blend;
+    float a = saturate((d - 0.45) * 10.0) * c.a;
+    o_color = float4(c.rgb * a, a);
+}

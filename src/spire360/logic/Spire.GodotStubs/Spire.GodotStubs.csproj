@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Replacement for GodotSharp.dll: no-op Godot types that satisfy the game
+    assembly's references so its logic runs without the engine.
+    Forked from sts2-cli's GodotStubs (MIT).
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Godot</RootNamespace>
+    <AssemblyName>GodotSharp</AssemblyName>
+    <Version>4.5.1.0</Version>
+    <AssemblyVersion>4.5.1.0</AssemblyVersion>
+    <IsAotCompatible>true</IsAotCompatible>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <NoWarn>$(NoWarn);CS0067;CS0108;CS0114;CS8618;CS8625;CS8603</NoWarn>
+  </PropertyGroup>
+  <!--
+    Manual/    hand-written stubs, with real behaviour where the game logic needs it.
+    Generated/ every other GodotSharp member the game references, generated from
+               the real GodotSharp.dll by Spire.ApiDump in gen-stubs mode
+               (build_logic.py, stage "stubs"). SpireManualOnly=true builds
+               Manual/ alone, which the generator compares against.
+  -->
+  <ItemGroup Condition="'$(SpireManualOnly)' == 'true'">
+    <Compile Remove="Generated/**" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,30 @@
+// Cuphead/Sprites/ChaliceRecolor: the texel's hue, saturation and value and its rgb, each normalised,
+// against two references; past _Threshold in both the cream turns grey, past _ThresholdShoes in both the
+// blue turns gold; mixed in by _RecolorFactor, times the colour, premultiplied. No branches.
+void main(
+    float4 v_color : COLOR0,
+    float2 v_uv : TEXCOORD0,
+    float4 v_blend : TEXCOORD1,
+    float4 p0 : TEXCOORD2,
+    float4 p1 : TEXCOORD3,
+    float4 p2 : TEXCOORD4,
+    uniform sampler2D tex : TEXUNIT0,
+    out float4 o_color : COLOR)
+{
+    float4 t = tex2D(tex, v_uv);
+    float4 p = lerp(float4(t.b, t.g, -1.0, 2.0 / 3.0), float4(t.g, t.b, 0.0, -1.0 / 3.0), step(t.b, t.g));
+    float4 q = lerp(float4(p.x, p.y, p.w, t.r), float4(t.r, p.y, p.z, p.x), step(p.x, t.r));
+    float d = q.x - min(q.w, q.y);
+    float3 h = float3(abs(q.z + (q.w - q.y) / (6.0 * max(d, 1e-6))), d / max(q.x, 1e-6), q.x);
+    float3 n = h * rsqrt(max(dot(h, h), 1e-12));
+    float3 u = t.rgb * rsqrt(max(dot(t.rgb, t.rgb), 1e-12));
+    float ha = dot(n, float3(0.136547, 0.343266, 0.929259)), hb = dot(n, float3(0.496589, 0.321275, 0.806338));
+    float hue = step(1e-6, d);
+    float a = hue * (1.0 - step(ha, p0.x)) * (1.0 - step(dot(u, float3(0.657745, 0.615761, 0.433832)), p0.x));
+    float b = hue * (1.0 - step(hb, p0.y)) * (1.0 - step(dot(u, float3(0.434995, 0.571293, 0.695991)), p0.y));
+    float grey = q.x + lerp(0.031373, 0.011765, 1.0 - step(hb, ha));
+    float3 gold = (q.x + 0.011765) * float3(1.0, 0.823045, 0.164609);
+    float3 r = lerp(lerp(t.rgb, float3(grey, grey, grey), a), gold, b);
+    float4 c = float4(lerp(t.rgb, r, p0.z), t.a) * v_color * v_blend;
+    o_color = float4(c.rgb * c.a, c.a);
+}

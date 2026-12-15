@@ -1,0 +1,11 @@
+# Reflection roots for GameData/objects/level0.chob (scene_start).
+# The MonoBehaviour at path 11 refers to globalgamemanagers.assets path 515.
+UnityEngine.CoreModule	UnityEngine.GameObject	allocation
+UnityEngine.CoreModule	UnityEngine.Transform	allocation
+UnityEngine.CoreModule	UnityEngine.Camera	allocation
+UnityEngine.CoreModule	UnityEngine.GUILayer	allocation
+UnityEngine.CoreModule	UnityEngine.FlareLayer	allocation
+UnityEngine.AudioModule	UnityEngine.AudioListener	allocation
+Assembly-CSharp	CupheadStartScene	members
+# CupheadStartScene.Awake creates the Cuphead singleton through reflection.
+Assembly-CSharp	Cuphead	members

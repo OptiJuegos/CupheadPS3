@@ -1,0 +1,8 @@
+// Graphics.Blit without a material: the texels as they are (drawn replacing the target).
+void main(
+    float2 v_uv : TEXCOORD0,
+    uniform sampler2D tex : TEXUNIT0,
+    out float4 o_color : COLOR)
+{
+    o_color = tex2D(tex, v_uv);
+}

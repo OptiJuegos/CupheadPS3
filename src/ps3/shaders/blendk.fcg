@@ -1,0 +1,20 @@
+// Sprites/Blend Modes/Screen and Hard Light (p0.x 1): both come out as the target times K plus M, so this
+// pass multiplies the target by K. Screen: 1 - a + a c (1 - s); Hard Light, by the texel's red: at least one
+// half 1 - a + 2a (1 - s), else 1 - a.
+void main(
+    float4 v_color : COLOR0,
+    float2 v_uv : TEXCOORD0,
+    float4 v_blend : TEXCOORD1,
+    float4 p0 : TEXCOORD2,
+    float4 p1 : TEXCOORD3,
+    float4 p2 : TEXCOORD4,
+    uniform sampler2D tex : TEXUNIT0,
+    out float4 o_color : COLOR)
+{
+    float4 s = tex2D(tex, v_uv);
+    float4 c = v_color * v_blend;
+    float a = s.a * c.a;
+    float3 screen = 1.0 - a + a * c.rgb * (1.0 - s.rgb);
+    float3 hard = 1.0 - a + step(0.5, s.r) * 2.0 * a * (1.0 - s.rgb);
+    o_color = float4(lerp(screen, hard, p0.x), 1.0);
+}

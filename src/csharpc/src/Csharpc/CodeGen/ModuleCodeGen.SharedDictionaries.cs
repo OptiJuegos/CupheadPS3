@@ -1,0 +1,696 @@
+using Csharpc.Llvm;
+using Microsoft.CodeAnalysis;
+
+namespace Csharpc.CodeGen;
+
+/// <summary>What a shared generic body reads from its class's generic dictionary (ADR 0026, step 3b-1).</summary>
+internal enum SharedHandle
+{
+    /// <summary>The method table a cast or type test compares against (csrt_isinst_class / csrt_castclass).</summary>
+    Cast,
+    /// <summary>The method table that identifies the type to reflection (typeof).</summary>
+    TypeOf,
+    /// <summary>The method table of the array type whose element is the slot's type (new T[], ldelema's exact-type check).</summary>
+    Array,
+    /// <summary>The method table a `new` of the class allocates with.</summary>
+    Alloc,
+    /// <summary>The identity of an interface over T that shared code dispatches through (csrt_interface_slots_cached).</summary>
+    Interface,
+    /// <summary>The generic dictionary of a shared static or generic method the body calls (its hidden argument, ADR 0026 step 4).</summary>
+    MethodDictionary,
+    /// <summary>The method table of a delegate type over T the body creates (`ldftn; newobj D`).</summary>
+    DelegateType,
+    /// <summary>The function a delegate the body creates calls: the exact method's own entry (Delegate.Method describes it).</summary>
+    DelegateTarget,
+    /// <summary>The same for a static method bound with a null target: its thunk with the delegate's calling convention.</summary>
+    DelegateStaticThunk,
+    /// <summary>The address of an exact static field of a generic type over T.</summary>
+    StaticField,
+    /// <summary>The address of an exact generic type's csrt_ClassInit state global.</summary>
+    ClassInitState,
+    /// <summary>The exact generic type's __csharpc_cctor_check function.</summary>
+    ClassInitCheck,
+    /// <summary>The closed-world dispatcher (GenericInterfaceDispatcherFor) of a generic virtual or generic interface method over T.</summary>
+    GenericVirtualDispatcher,
+}
+
+/// <summary>
+/// Generic dictionaries of shared generic code (ADR 0026, step 3b-1). A canonical body (List&lt;__Canon0&gt;.Grow) cannot name the method table
+/// of T[], so it reads it from the dictionary of the object it runs on: this -> method table -> the dictionary slot of the generic class ->
+/// entry. Slots are assigned per canonical class as its bodies are lowered, in lowering order (which is single-threaded and deterministic),
+/// and every exact instantiation of the class gets every slot filled: the queue below is drained with the function worklists, because
+/// filling an entry can need a new method table and what it references. The constants are emitted once nothing is left to lower.
+/// </summary>
+public sealed partial class ModuleCodeGen
+{
+    private sealed class SharedDictionary
+    {
+        public readonly List<(SharedHandle Kind, ISymbol Symbol)> Slots = [];
+        public readonly Dictionary<ISymbol, int>[] Index = [.. Enumerable.Range(0, Enum.GetValues<SharedHandle>().Length).Select(_ => new Dictionary<ISymbol, int>(SymbolEqualityComparer.Default))];
+        public readonly List<SharedInstance> Instances = [];
+        /// <summary>Interface members over T the canonical bodies dispatch through, with their slot (step 3b-2).</summary>
+        public readonly List<(IMethodSymbol Target, int Index)> Dispatches = [];
+        public readonly HashSet<(IMethodSymbol, int)> DispatchSet = new(new DispatchComparer());
+        /// <summary>Interface slots over T bound as delegates (ldvirtftn) by canonical bodies.</summary>
+        public readonly List<(INamedTypeSymbol Interface, int Index)> InterfaceDelegateSlots = [];
+        public readonly HashSet<(INamedTypeSymbol, int)> InterfaceDelegateSlotSet = new(new InterfaceSlotComparer());
+        /// <summary>Array interfaces over T a canonical body converts a T[] to (e.g. passing T[] to Func&lt;IEnumerable&lt;T&gt;, int&gt;).</summary>
+        public readonly List<INamedTypeSymbol> ArrayInterfaces = [];
+        public readonly HashSet<INamedTypeSymbol> ArrayInterfaceSet = new(SymbolEqualityComparer.Default);
+        /// <summary>Dynamically accessed reflection requests over marker-dependent types, replayed per exact instantiation.</summary>
+        public readonly List<(ITypeSymbol Type, int Kinds, string? Name)> DynamicallyAccessed = [];
+        public readonly HashSet<(ITypeSymbol, int, string?)> DynamicallyAccessedSet = new(new DynamicallyAccessedComparer());
+        /// <summary>Reflection root types mentioning markers, replayed per exact instantiation.</summary>
+        public readonly List<(ITypeSymbol Type, bool FrameworkCaller)> ReflectionRoots = [];
+        public readonly HashSet<(ITypeSymbol, bool)> ReflectionRootSet = new(new ReflectionRootComparer());
+        /// <summary>Program instantiations mentioning markers created in canonical user code, replayed per exact instantiation.</summary>
+        public readonly List<ITypeSymbol> ProgramInstantiations = [];
+        public readonly HashSet<ITypeSymbol> ProgramInstantiationSet = new(SymbolEqualityComparer.Default);
+        /// <summary>Constructed user class types mentioning markers, replayed per exact instantiation.</summary>
+        public readonly List<ITypeSymbol> ConstructedTypes = [];
+        public readonly HashSet<ITypeSymbol> ConstructedTypeSet = new(SymbolEqualityComparer.Default);
+    }
+
+    private sealed class DispatchComparer : IEqualityComparer<(IMethodSymbol, int)>
+    {
+        public bool Equals((IMethodSymbol, int) a, (IMethodSymbol, int) b) => a.Item2 == b.Item2 && SymbolEqualityComparer.Default.Equals(a.Item1, b.Item1);
+        public int GetHashCode((IMethodSymbol, int) d) => HashCode.Combine(SymbolEqualityComparer.Default.GetHashCode(d.Item1), d.Item2);
+    }
+
+    private sealed class InterfaceSlotComparer : IEqualityComparer<(INamedTypeSymbol, int)>
+    {
+        public bool Equals((INamedTypeSymbol, int) a, (INamedTypeSymbol, int) b) => a.Item2 == b.Item2 && SymbolEqualityComparer.Default.Equals(a.Item1, b.Item1);
+        public int GetHashCode((INamedTypeSymbol, int) d) => HashCode.Combine(SymbolEqualityComparer.Default.GetHashCode(d.Item1), d.Item2);
+    }
+
+    private sealed class DynamicallyAccessedComparer : IEqualityComparer<(ITypeSymbol, int, string?)>
+    {
+        public bool Equals((ITypeSymbol, int, string?) a, (ITypeSymbol, int, string?) b) =>
+            a.Item2 == b.Item2 && string.Equals(a.Item3, b.Item3, StringComparison.Ordinal) && SymbolEqualityComparer.Default.Equals(a.Item1, b.Item1);
+        public int GetHashCode((ITypeSymbol, int, string?) d) =>
+            HashCode.Combine(SymbolEqualityComparer.Default.GetHashCode(d.Item1), d.Item2, d.Item3);
+    }
+
+    private sealed class ReflectionRootComparer : IEqualityComparer<(ITypeSymbol, bool)>
+    {
+        public bool Equals((ITypeSymbol, bool) a, (ITypeSymbol, bool) b) =>
+            a.Item2 == b.Item2 && SymbolEqualityComparer.Default.Equals(a.Item1, b.Item1);
+        public int GetHashCode((ITypeSymbol, bool) d) =>
+            HashCode.Combine(SymbolEqualityComparer.Default.GetHashCode(d.Item1), d.Item2);
+    }
+
+    /// <summary>
+    /// An exact instantiation of shared code: a class (its dictionary is reached through its method table) or a static or generic method
+    /// (its dictionary is the hidden argument its exact entry passes: <see cref="MethodDictionary"/>).
+    /// </summary>
+    private sealed class SharedInstance(ClassLayout? layout, IMethodSymbol? method, SharedDictionary dictionary, List<ITypeSymbol> arguments)
+    {
+        public readonly ClassLayout? Layout = layout;
+        public readonly IMethodSymbol? Method = method;
+        public readonly SharedDictionary Dictionary = dictionary;
+        public readonly List<ITypeSymbol> Arguments = arguments;
+        public readonly List<LLVMValueRef> Entries = [];
+        /// <summary>A method's dictionary as its users see it until it is emitted (its slots are assigned while lowering goes on).</summary>
+        public LLVMValueRef Pending;
+    }
+
+    private readonly Dictionary<INamedTypeSymbol, SharedDictionary> _sharedDictionaries = new(SymbolEqualityComparer.Default);
+    private readonly Dictionary<INamedTypeSymbol, SharedInstance> _sharedInstances = new(SymbolEqualityComparer.Default);
+    private readonly Queue<(SharedInstance Instance, int Slot)> _pendingSharedFills = new();
+    private bool _sharedDictionariesEmitted;
+    private LLVMValueRef _canonMethodTable;
+
+    /// <summary>
+    /// The function a delegate to <paramref name="method"/> calls. A method compiled as its canonical form shares that function with every
+    /// instantiation it stands for, and Delegate.Method answers from the function a delegate holds (the delegate-method table is keyed by
+    /// it), so a delegate gets a forwarder of its own per exact instantiation: `Repo&lt;Customer&gt;.Name` and `Repo&lt;string&gt;.Name` stay
+    /// two methods to reflection, and two delegates to the same instantiation still hold the same function (delegate equality).
+    /// </summary>
+    internal LLVMValueRef DelegateEntry(IMethodSymbol method, LoweredFunction lowered)
+    {
+        if (!SharedGenerics || !SharedGenericsInfo.Active || SharedGenericsInfo.ShareAs(method) is not { } canonical
+            || SymbolEqualityComparer.Default.Equals(canonical, method)
+            || SharedGenericsInfo.NeedsInstantiatingArgument(canonical)) return lowered.Fn; // (a method's exact entry is already its own)
+        var key = "exact:" + Mangler.Method(method);
+        if (_globals.TryGetValue(key, out var existing)) return existing;
+        var entry = Module.AddFunction(Mangler.Method(method) + "$exact", lowered.Type);
+        Native.LLVMSetLinkage(entry, LLVMLinkage.Internal);
+        using var b = new IrBuilder(Llvm);
+        b.PositionAtEnd(b.AppendBlock(entry, "entry"));
+        var args = new LLVMValueRef[Native.LLVMCountParams(entry)];
+        for (var i = 0; i < args.Length; i++) args[i] = entry.Param((uint)i);
+        var result = b.Call(lowered.Type, lowered.Fn, args);
+        if (Native.LLVMGetReturnType(lowered.Type).IsVoid) b.RetVoid(); else b.Ret(result);
+        return _globals[key] = entry;
+    }
+
+    /// <summary>Does the method (its class or its own type arguments) name a canonical marker?</summary>
+    internal bool IsCanonDependentMethod(IMethodSymbol method) => SharedGenerics && SharedGenericsInfo.Active
+        && ((method.ContainingType is { } owner && SharedGenericsInfo.MentionsMarker(owner)) || method.TypeArguments.Any(SharedGenericsInfo.MentionsMarker));
+
+    /// <summary>Is the method a canonical static, generic, or generic-struct method, which takes its dictionary as a hidden last argument?</summary>
+    internal bool NeedsInstantiatingArgument(IMethodSymbol method) => IsCanonDependentMethod(method) && SharedGenericsInfo.NeedsInstantiatingArgument(method);
+
+    /// <summary>The 0-based index of a handle in the dictionary of a canonical static or generic method.</summary>
+    internal int MethodSharedSlot(IMethodSymbol canonical, SharedHandle kind, ISymbol symbol) =>
+        SharedSlot(MethodSharedDictionaryOf(canonical), canonical, kind, symbol);
+
+    /// <summary>Does the type name a canonical marker? Only shared generic code (--shared-generics) has such types.</summary>
+    internal bool IsCanonDependent(ITypeSymbol? type) => SharedGenerics && type is not null && SharedGenericsInfo.Active && SharedGenericsInfo.MentionsMarker(type);
+
+    /// <summary>
+    /// Reflection describes exact types only: a canonical type reaching it is a lowering path that should have kept its method exact (or
+    /// taken the type from the dictionary). An internal error that names the path, rather than metadata about "__Canon0".
+    /// </summary>
+    internal void CheckNotCanonical(ITypeSymbol type, string what)
+    {
+        if (IsCanonDependent(type))
+            throw new CompileError("CSLLVM0004", $"internal error: {what} for the canonical type '{type}' (lowering {_currentCaller?.ToDisplayString() ?? "?"})", null);
+    }
+
+    /// <summary>
+    /// What stands for the method table of a type that names a marker. No such table exists: shared code takes the exact one from its
+    /// dictionary. Any use of this symbol left at the end is a lowering path that was not taught to, and fails the compile
+    /// (<see cref="CheckSharedGenericLeaks"/>) rather than letting a marker reach the program.
+    /// </summary>
+    internal LLVMValueRef CanonMethodTable =>
+        _canonMethodTable.IsNull ? _canonMethodTable = Module.AddGlobal("csharpc.shared.marker", Llvm.I8, constant: true) : _canonMethodTable;
+
+    private SharedDictionary SharedDictionaryOf(INamedTypeSymbol canonical) =>
+        _sharedDictionaries.TryGetValue(canonical, out var dictionary) ? dictionary : _sharedDictionaries[canonical] = new SharedDictionary();
+
+    /// <summary>An exact instantiation of a shared generic class: its dictionary gets every slot the canonical bodies ask for.</summary>
+    private void RegisterSharedInstance(ClassLayout layout)
+    {
+        if (SharedGenericsInfo.CanonicalizeArguments(layout.Type) is not { } canonical) return;
+        var dictionary = SharedDictionaryOf(canonical);
+        var instance = new SharedInstance(layout, null, dictionary, SharedGenericsInfo.MarkerArguments(layout.Type));
+        _sharedInstances[layout.Type] = instance;
+        AddSharedInstance(instance);
+    }
+
+    private void AddSharedInstance(SharedInstance instance)
+    {
+        var dictionary = instance.Dictionary;
+        dictionary.Instances.Add(instance);
+        for (var slot = 0; slot < dictionary.Slots.Count; slot++) _pendingSharedFills.Enqueue((instance, slot));
+        for (var i = 0; i < dictionary.Dispatches.Count; i++)
+            NoteExactInterfaceDispatch(instance, dictionary.Dispatches[i].Target, dictionary.Dispatches[i].Index);
+        for (var i = 0; i < dictionary.InterfaceDelegateSlots.Count; i++)
+            NoteInterfaceDelegateSlot((INamedTypeSymbol)SharedGenericsInfo.Instantiate(dictionary.InterfaceDelegateSlots[i].Interface, instance.Arguments), dictionary.InterfaceDelegateSlots[i].Index);
+        for (var i = 0; i < dictionary.ArrayInterfaces.Count; i++)
+            RequestArrayInterface((INamedTypeSymbol)SharedGenericsInfo.Instantiate(dictionary.ArrayInterfaces[i], instance.Arguments));
+        for (var i = 0; i < dictionary.DynamicallyAccessed.Count; i++)
+        {
+            var (type, kinds, name) = dictionary.DynamicallyAccessed[i];
+            ReplaySharedDynamicallyAccessed(instance, type, kinds, name);
+        }
+        for (var i = 0; i < dictionary.ReflectionRoots.Count; i++)
+        {
+            var (type, frameworkCaller) = dictionary.ReflectionRoots[i];
+            ReplaySharedReflectionRoot(instance, type, frameworkCaller);
+        }
+        for (var i = 0; i < dictionary.ProgramInstantiations.Count; i++)
+            ReplaySharedProgramInstantiation(instance, dictionary.ProgramInstantiations[i]);
+        for (var i = 0; i < dictionary.ConstructedTypes.Count; i++)
+            ReplaySharedConstructedType(instance, dictionary.ConstructedTypes[i]);
+    }
+
+    private SharedDictionary? CurrentSharedDictionary()
+    {
+        if (!SharedGenerics || !SharedGenericsInfo.Active || _currentCaller is null || !SharedGenericsInfo.IsShared(_currentCaller)) return null;
+        if (NeedsInstantiatingArgument(_currentCaller)) return MethodSharedDictionaryOf(_currentCaller);
+        if (_currentCaller.ContainingType is { TypeKind: TypeKind.Class } owner
+            && SharedGenericsInfo.CanonicalizeArguments(GetLayout(owner).Type) is { } canonicalOwner)
+            return SharedDictionaryOf(canonicalOwner);
+        return null;
+    }
+
+    internal bool TryNoteSharedDynamicallyAccessed(ITypeSymbol type, int kinds, string? name)
+    {
+        if (CurrentSharedDictionary() is not { } dictionary) return false;
+        if (!dictionary.DynamicallyAccessedSet.Add((type, kinds, name))) return true;
+        dictionary.DynamicallyAccessed.Add((type, kinds, name));
+        var count = dictionary.Instances.Count;
+        for (var i = 0; i < count; i++) ReplaySharedDynamicallyAccessed(dictionary.Instances[i], type, kinds, name);
+        return true;
+    }
+
+    internal bool TryNoteSharedReflectionRoot(ITypeSymbol type, bool frameworkCaller)
+    {
+        if (CurrentSharedDictionary() is not { } dictionary) return false;
+        if (!dictionary.ReflectionRootSet.Add((type, frameworkCaller))) return true;
+        dictionary.ReflectionRoots.Add((type, frameworkCaller));
+        var count = dictionary.Instances.Count;
+        for (var i = 0; i < count; i++) ReplaySharedReflectionRoot(dictionary.Instances[i], type, frameworkCaller);
+        return true;
+    }
+
+    internal bool TryNoteSharedProgramInstantiation(ITypeSymbol type)
+    {
+        if (CurrentSharedDictionary() is not { } dictionary) return false;
+        if (!dictionary.ProgramInstantiationSet.Add(type)) return true;
+        dictionary.ProgramInstantiations.Add(type);
+        var count = dictionary.Instances.Count;
+        for (var i = 0; i < count; i++) ReplaySharedProgramInstantiation(dictionary.Instances[i], type);
+        return true;
+    }
+
+    internal bool TryNoteSharedConstructedType(ITypeSymbol type)
+    {
+        if (CurrentSharedDictionary() is not { } dictionary) return false;
+        if (!dictionary.ConstructedTypeSet.Add(type)) return true;
+        dictionary.ConstructedTypes.Add(type);
+        var count = dictionary.Instances.Count;
+        for (var i = 0; i < count; i++) ReplaySharedConstructedType(dictionary.Instances[i], type);
+        return true;
+    }
+
+    private void ReplaySharedDynamicallyAccessed(SharedInstance instance, ITypeSymbol type, int kinds, string? name)
+    {
+        var exact = SharedGenericsInfo.Instantiate(type, instance.Arguments);
+        if (GenericDepth(exact) - 1 > MaxGenericDepth) return;
+        MarkDynamicallyAccessed(exact, kinds, name);
+    }
+
+    private void ReplaySharedReflectionRoot(SharedInstance instance, ITypeSymbol type, bool frameworkCaller)
+    {
+        var exact = SharedGenericsInfo.Instantiate(type, instance.Arguments);
+        if (GenericDepth(exact) - 1 > MaxGenericDepth) return;
+        if (frameworkCaller && !MentionsProgramOrPackageType(exact)) return;
+        KeepReflectionType(exact);
+    }
+
+    private void ReplaySharedProgramInstantiation(SharedInstance instance, ITypeSymbol type)
+    {
+        var exact = SharedGenericsInfo.Instantiate(type, instance.Arguments);
+        if (GenericDepth(exact) - 1 > MaxGenericDepth) return;
+        NoteProgramInstantiation(exact);
+    }
+
+    private void ReplaySharedConstructedType(SharedInstance instance, ITypeSymbol type)
+    {
+        var exact = SharedGenericsInfo.Instantiate(type, instance.Arguments);
+        if (GenericDepth(exact) - 1 > MaxGenericDepth) return;
+        if (exact is INamedTypeSymbol { TypeKind: TypeKind.Class, IsAbstract: false, IsStatic: false } named && IsUserType(named)
+            && !TypeSubstitution.IsOpen(named))
+            NoteConstructed(GetLayout(named).MethodTable);
+    }
+
+    private readonly Dictionary<IMethodSymbol, SharedDictionary> _methodSharedDictionaries = new(SymbolEqualityComparer.Default);
+    private readonly Dictionary<IMethodSymbol, SharedInstance> _methodSharedInstances = new(SymbolEqualityComparer.Default);
+
+    /// <summary>The dictionary layout every exact instantiation of a canonical static, generic, or generic-struct method shares.</summary>
+    private SharedDictionary MethodSharedDictionaryOf(IMethodSymbol canonical) =>
+        _methodSharedDictionaries.TryGetValue(canonical, out var dictionary) ? dictionary : _methodSharedDictionaries[canonical] = new SharedDictionary();
+
+    /// <summary>
+    /// The generic dictionary of an exact static, generic, or generic-struct method compiled as its canonical form (ADR 0026, step 4): the
+    /// hidden argument its callers pass. One constant per exact instantiation, holding the entry of each 0-based slot its canonical body
+    /// asks for (or null when the canonical body has 0 slots). Until the slots are all known it is a placeholder global, replaced when
+    /// dictionaries are emitted (<see cref="FinishMethodDictionaries"/>).
+    /// </summary>
+    internal LLVMValueRef MethodDictionary(IMethodSymbol exact, IMethodSymbol canonical)
+    {
+        if (IsCanonDependentMethod(exact))
+            throw new CompileError("CSLLVM0004", $"internal error: generic dictionary requested for canonical method '{exact}'", null);
+        if (_methodSharedInstances.TryGetValue(exact, out var existing)) return existing.Pending;
+        if (_sharedDictionariesEmitted)
+            throw new CompileError("CSLLVM0004", $"internal error: the generic dictionary of '{exact}' is requested after the dictionaries were emitted", null);
+        CheckGenericDepth(exact);
+        NoteDynamicallyAccessedInstantiation(exact);
+        var instance = new SharedInstance(null, exact, MethodSharedDictionaryOf(canonical), SharedGenericsInfo.MarkerArguments(exact))
+        {
+            Pending = Module.AddGlobal(Mangler.Method(exact) + "$GDICT.pending", Llvm.I8, constant: true, linkage: LLVMLinkage.External),
+        };
+        _methodSharedInstances[exact] = instance;
+        AddSharedInstance(instance);
+        return instance.Pending;
+    }
+
+    /// <summary>
+    /// The exact entry of a static, generic, or generic-struct method compiled as its canonical form: a function with the exact method's
+    /// own signature that calls the canonical body with the instantiation's dictionary. It is what exact code calls, what a delegate binds
+    /// (so Delegate.Method and delegate equality see the exact method) and what a generic virtual method's dispatcher calls; LLVM inlines it.
+    /// </summary>
+    private LoweredFunction InstantiatingStub(IMethodSymbol exact, IMethodSymbol canonical)
+    {
+        CheckGenericDepth(exact);
+        var body = GetFunction(canonical);
+        var type = FunctionTypeOf(exact);
+        var stub = Module.AddFunction(Mangler.Method(exact), type);
+        var lowered = _functions[exact] = new LoweredFunction(stub, type);
+        Native.LLVMSetLinkage(stub, LLVMLinkage.Internal);
+        Llvm.AddFunctionAttribute(stub, "uwtable", 2);
+        Llvm.AddFunctionAttribute(stub, "alwaysinline");
+        using var b = new IrBuilder(Llvm);
+        b.PositionAtEnd(b.AppendBlock(stub, "entry"));
+        var count = (int)Native.LLVMCountParams(stub);
+        var args = new LLVMValueRef[count + 1];
+        for (var i = 0; i < count; i++) args[i] = stub.Param((uint)i);
+        args[count] = MethodDictionary(exact, canonical);
+        var result = b.Call(body.Type, body.Fn, args);
+        if (Native.LLVMGetReturnType(type).IsVoid) b.RetVoid(); else b.Ret(result);
+        return lowered;
+    }
+
+    /// <summary>Emits the methods' dictionaries, once every slot is known and filled, in place of their placeholders.</summary>
+    private void FinishMethodDictionaries()
+    {
+        if (_methodSharedInstances.Count == 0) return;
+        _sharedDictionariesEmitted = true;
+        if (_pendingSharedFills.Count != 0)
+            throw new CompileError("CSLLVM0004", "internal error: the methods' generic dictionaries are emitted before they are filled", null);
+        var emitted = new List<(LLVMValueRef Pending, LLVMValueRef Global)>();
+        foreach (var (exact, instance) in _methodSharedInstances)
+        {
+            if (instance.Entries.Count != instance.Dictionary.Slots.Count)
+                throw new CompileError("CSLLVM0004", $"internal error: the generic dictionary of '{exact}' is emitted before it is filled", null);
+            if (instance.Entries.Count == 0)
+            {
+                emitted.Add((instance.Pending, LlvmContext.Null(Llvm.Ptr)));
+                continue;
+            }
+            var init = LlvmContext.ConstArray(Llvm.Ptr, [.. instance.Entries]);
+            var global = Module.AddGlobal(Mangler.Method(exact) + "$GDICT", Native.LLVMTypeOf(init), init, constant: true, linkage: LLVMLinkage.Internal);
+            emitted.Add((instance.Pending, global));
+        }
+        foreach (var (pending, global) in emitted)
+        {
+            Native.LLVMReplaceAllUsesWith(pending, global);
+            Native.LLVMDeleteGlobal(pending);
+        }
+    }
+
+    /// <summary>
+    /// A canonical body of <paramref name="canonicalOwner"/> converts an array over T to <paramref name="itf"/> (such as passing T[]
+    /// to Func&lt;IEnumerable&lt;T&gt;, int&gt;): request the exact interface on arrays for every exact instantiation, now and later.
+    /// </summary>
+    internal void NoteSharedArrayInterface(INamedTypeSymbol canonicalOwner, INamedTypeSymbol itf) =>
+        NoteSharedArrayInterface(SharedDictionaryOf(canonicalOwner), itf);
+
+    /// <summary>The same for a canonical static or generic method: every exact instantiation of it requests its array interface.</summary>
+    internal void NoteSharedMethodArrayInterface(IMethodSymbol canonical, INamedTypeSymbol itf) =>
+        NoteSharedArrayInterface(MethodSharedDictionaryOf(canonical), itf);
+
+    private void NoteSharedArrayInterface(SharedDictionary dictionary, INamedTypeSymbol itf)
+    {
+        if (!dictionary.ArrayInterfaceSet.Add(itf)) return;
+        dictionary.ArrayInterfaces.Add(itf);
+        foreach (var instance in dictionary.Instances)
+            RequestArrayInterface((INamedTypeSymbol)SharedGenericsInfo.Instantiate(itf, instance.Arguments));
+    }
+
+    /// <summary>
+    /// A canonical body of <paramref name="canonicalOwner"/> dispatches through slot <paramref name="index"/> of an interface over T: every
+    /// exact instantiation, now and later, dispatches through that slot of its own interface (reachability and interface-map slots).
+    /// </summary>
+    internal void NoteSharedInterfaceDispatch(INamedTypeSymbol canonicalOwner, IMethodSymbol target, int index) =>
+        NoteSharedInterfaceDispatch(SharedDictionaryOf(canonicalOwner), target, index);
+
+    /// <summary>The same for a canonical static or generic method: every exact instantiation of it dispatches on its own interface.</summary>
+    internal void NoteSharedMethodInterfaceDispatch(IMethodSymbol canonical, IMethodSymbol target, int index) =>
+        NoteSharedInterfaceDispatch(MethodSharedDictionaryOf(canonical), target, index);
+
+    private void NoteSharedInterfaceDispatch(SharedDictionary dictionary, IMethodSymbol target, int index)
+    {
+        if (!dictionary.DispatchSet.Add((target, index))) return;
+        dictionary.Dispatches.Add((target, index));
+        foreach (var instance in dictionary.Instances) NoteExactInterfaceDispatch(instance, target, index);
+    }
+
+    internal void NoteSharedInterfaceDelegateSlot(INamedTypeSymbol canonicalOwner, INamedTypeSymbol itf, int index) =>
+        NoteSharedInterfaceDelegateSlot(SharedDictionaryOf(canonicalOwner), itf, index);
+
+    internal void NoteSharedMethodInterfaceDelegateSlot(IMethodSymbol canonical, INamedTypeSymbol itf, int index) =>
+        NoteSharedInterfaceDelegateSlot(MethodSharedDictionaryOf(canonical), itf, index);
+
+    private void NoteSharedInterfaceDelegateSlot(SharedDictionary dictionary, INamedTypeSymbol itf, int index)
+    {
+        if (!dictionary.InterfaceDelegateSlotSet.Add((itf, index))) return;
+        dictionary.InterfaceDelegateSlots.Add((itf, index));
+        foreach (var instance in dictionary.Instances)
+            NoteInterfaceDelegateSlot((INamedTypeSymbol)SharedGenericsInfo.Instantiate(itf, instance.Arguments), index);
+    }
+
+    private void NoteExactInterfaceDispatch(SharedInstance instance, IMethodSymbol target, int index)
+    {
+        var exactInterface = (INamedTypeSymbol)SharedGenericsInfo.Instantiate(target.ContainingType, instance.Arguments);
+        var exactTarget = exactInterface.GetMembers(target.Name).OfType<IMethodSymbol>()
+            .First(m => SymbolEqualityComparer.Default.Equals(m.OriginalDefinition, target.OriginalDefinition));
+        NoteInterfaceDispatch(exactInterface, index);
+        NoteVirtualCall(exactTarget);
+        // The receiver is a T: it may be a string or an array, whose interface maps hold only what the program converts them to. Exact
+        // code calls string.CompareTo directly where shared code dispatches through IComparable<string>, so the maps must hold it.
+        if (Compilation.GetSpecialType(SpecialType.System_String).AllInterfaces.Contains(exactInterface, SymbolEqualityComparer.Default))
+            RequestStringInterface(exactInterface);
+        RequestArrayInterface(exactInterface);
+    }
+
+    /// <summary>
+    /// The index, in the dictionaries of <paramref name="canonicalOwner"/>'s instantiations, of the handle a canonical body asks for
+    /// (entry 0 is the instantiation's own method table). The body's method must have named the type: the eligibility analysis
+    /// (SharedGenerics.ExactReason) decided from the same body that a dictionary can serve it.
+    /// </summary>
+    internal int SharedSlot(INamedTypeSymbol canonicalOwner, IMethodSymbol method, SharedHandle kind, ISymbol type) =>
+        SharedSlot(SharedDictionaryOf(canonicalOwner), method, kind, type) + 1;
+
+    /// <summary>The 0-based index of a handle in a dictionary layout, assigned the first time a canonical body of it asks (see above).</summary>
+    private int SharedSlot(SharedDictionary dictionary, IMethodSymbol method, SharedHandle kind, ISymbol type)
+    {
+        if (dictionary.Index[(int)kind].TryGetValue(type, out var known)) return known;
+        var valid = type switch
+        {
+            ITypeSymbol named => BodyNames(method, named),
+            IFieldSymbol field when kind == SharedHandle.StaticField => SharedGenericsInfo.BodyUsesStaticField(method, field),
+            IMethodSymbol callee => SharedGenericsInfo.BodyCalls(method, callee),
+            _ => false,
+        };
+        if (!valid)
+            throw new CompileError("CSLLVM0004", $"internal error: shared generic code '{method.OriginalDefinition}' asks its dictionary for the {kind} handle of '{type}', which its body does not name", null);
+        if (_sharedDictionariesEmitted)
+            throw new CompileError("CSLLVM0004", $"internal error: shared generic code '{method.OriginalDefinition}' lowered after the generic dictionaries were emitted", null);
+        var slot = dictionary.Slots.Count;
+        dictionary.Slots.Add((kind, type));
+        dictionary.Index[(int)kind][type] = slot;
+        foreach (var instance in dictionary.Instances) _pendingSharedFills.Enqueue((instance, slot));
+        return slot;
+    }
+
+    private readonly Dictionary<IMethodSymbol, HashSet<ITypeSymbol>> _sharedNamedTypes = new(SymbolEqualityComparer.Default);
+
+    /// <summary>Is the type one the canonical method's body names (SharedGenerics.NamedTypes), as lowering sees types: corelib-redirected?</summary>
+    private bool BodyNames(IMethodSymbol method, ITypeSymbol type)
+    {
+        ITypeSymbol Lowered(ITypeSymbol t) => CoreLib.Map(CoreLib.Unmap(TypeSubstitution.EraseTupleNames(t, Compilation)));
+        if (!_sharedNamedTypes.TryGetValue(method, out var named))
+        {
+            named = new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
+            foreach (var t in SharedGenericsInfo.NamedTypes(method)) named.Add(Lowered(t));
+            _sharedNamedTypes[method] = named;
+        }
+        return named.Contains(Lowered(type));
+    }
+
+    /// <summary>Fills the dictionary entries queued since the last round; true when there were any (they may have queued functions).</summary>
+    private bool FillSharedDictionaries()
+    {
+        if (_pendingSharedFills.Count == 0) return false;
+        while (_pendingSharedFills.TryDequeue(out var fill))
+        {
+            var (instance, slot) = fill;
+            var (kind, canonical) = instance.Dictionary.Slots[slot];
+            while (instance.Entries.Count <= slot) instance.Entries.Add(default);
+            var outerCaller = _currentCaller;
+            if (instance.Method is not null) _currentCaller = instance.Method;
+            try
+            {
+                if (canonical is IFieldSymbol canonicalField && kind == SharedHandle.StaticField)
+                {
+                    var exactOwner = (INamedTypeSymbol)SharedGenericsInfo.Instantiate(canonicalField.ContainingType, instance.Arguments);
+                    if (GenericDepth(exactOwner) - 1 > MaxGenericDepth)
+                        throw CompileError.Unsupported(
+                            $"generic instantiations nested more than {MaxGenericDepth} levels deep (recursive generic expansion in '{exactOwner.OriginalDefinition}')",
+                            exactOwner.OriginalDefinition);
+                    var exactField = exactOwner.GetMembers(canonicalField.Name).OfType<IFieldSymbol>()
+                        .First(f => SymbolEqualityComparer.Default.Equals(f.OriginalDefinition, canonicalField.OriginalDefinition));
+                    instance.Entries[slot] = StaticField(CoreLib.Map(exactField));
+                    continue;
+                }
+                if (canonical is IMethodSymbol target && kind is SharedHandle.DelegateTarget or SharedHandle.DelegateStaticThunk)
+                {
+                    // What exact code binds (FunctionCodeGen.EmitDelegateCreation), for the exact method this instantiation names.
+                    var exactTarget = CoreLib.Map(SharedGenericsInfo.Instantiate(target, instance.Arguments));
+                    CheckGenericDepth(exactTarget);
+                    var fn = kind == SharedHandle.DelegateStaticThunk ? StaticThunk(exactTarget) : DelegateEntry(exactTarget, GetFunction(exactTarget));
+                    NoteDelegateMethod(fn, exactTarget, sourceLambda: false);
+                    instance.Entries[slot] = fn;
+                    continue;
+                }
+                if (canonical is IMethodSymbol gvmTarget && kind == SharedHandle.GenericVirtualDispatcher)
+                {
+                    var exactTarget = CoreLib.Map(SharedGenericsInfo.Instantiate(gvmTarget, instance.Arguments));
+                    CheckGenericDepth(exactTarget);
+                    NoteVirtualCall(exactTarget);
+                    if (exactTarget.ContainingType.TypeKind == TypeKind.Interface)
+                    {
+                        if (Compilation.GetSpecialType(SpecialType.System_String).AllInterfaces.Contains(exactTarget.ContainingType, SymbolEqualityComparer.Default))
+                            RequestStringInterface(exactTarget.ContainingType);
+                        RequestArrayInterface(exactTarget.ContainingType);
+                    }
+                    instance.Entries[slot] = GenericInterfaceDispatcherFor(exactTarget).Fn;
+                    continue;
+                }
+                if (canonical is IMethodSymbol callee)
+                {
+                    // The callee as this instantiation calls it, and the dictionary its canonical body takes.
+                    var exactCallee = SharedGenericsInfo.Instantiate(callee, instance.Arguments);
+                    CheckGenericDepth(exactCallee);
+                    var mappedExact = CoreLib.Map(exactCallee);
+                    var canonicalCallee = SharedGenericsInfo.Canonicalize(mappedExact);
+                    if (!SharedGenericsInfo.NeedsInstantiatingArgument(canonicalCallee))
+                        throw new CompileError("CSLLVM0004", $"internal error: '{exactCallee}', called from shared code, has no canonical form that takes a dictionary", null);
+                    GetFunction(canonicalCallee);
+                    instance.Entries[slot] = MethodDictionary(mappedExact, canonicalCallee);
+                    continue;
+                }
+                var exact = SharedGenericsInfo.Instantiate((ITypeSymbol)canonical, instance.Arguments);
+                instance.Entries[slot] = SharedEntry(kind, exact);
+            }
+            catch (CompileError error)
+            {
+                instance.Entries[slot] = LlvmContext.Null(Llvm.Ptr);
+                if (!AllowUnsupported && error.Id != "CSLLVM0004"
+                    && instance.Method is { } owner && !CoreLib.IsCoreLib(owner) && Il.OwnerOf(owner) is null && IsProgramSourceMethod(owner))
+                {
+                    if (error.Location is not { IsInSource: true } && owner.Locations.FirstOrDefault() is { IsInSource: true } at)
+                        error = new CompileError(error.Id, error.Message, at);
+                    _ilFailures.Add((owner, error));
+                }
+                else Errors.Add(error);
+            }
+            finally { _currentCaller = outerCaller; }
+        }
+        return true;
+    }
+
+    /// <summary>The handle exact code would have used for <paramref name="exact"/>: the same calls FunctionCodeGen makes for a known type.</summary>
+    private LLVMValueRef SharedEntry(SharedHandle kind, ITypeSymbol exact)
+    {
+        // `new C<C<T>>()` in shared code: each exact instantiation's dictionary names a deeper one, and filling it would expand forever.
+        // Exact code stops at the depth cutoff when the constructor is requested (CheckGenericDepth); shared code asks for the type
+        // here, so the same cutoff and the same diagnostic apply here.
+        if (GenericDepth(exact) - 1 > MaxGenericDepth)
+        {
+            if (kind == SharedHandle.Alloc && exact is INamedTypeSymbol allocated && allocated.InstanceConstructors.FirstOrDefault() is { } constructor)
+                CheckGenericDepth(constructor);
+            throw CompileError.Unsupported(
+                $"generic instantiations nested more than {MaxGenericDepth} levels deep (recursive generic expansion in '{exact.OriginalDefinition}')",
+                exact.OriginalDefinition);
+        }
+        switch (kind)
+        {
+            case SharedHandle.Cast:
+                // (a T[] can be cast to the interfaces arrays implement: IlCastClass / IsInstance request them for a known target)
+                if (exact is INamedTypeSymbol { TypeKind: TypeKind.Interface } itf) RequestArrayInterface(itf);
+                return FunctionCodeGen.MethodTableFor(this, exact, null!);
+            case SharedHandle.TypeOf:
+                FunctionCodeGen.NoteTypeObject(this, exact);
+                return TypeMethodTable(exact, null!);
+            case SharedHandle.Array:
+                return ArrayMethodTable(exact);
+            case SharedHandle.Interface:
+                return InterfaceMethodTable((INamedTypeSymbol)exact);
+            case SharedHandle.DelegateType:
+                return DelegateMethodTable((INamedTypeSymbol)exact);
+            case SharedHandle.ClassInitState:
+            case SharedHandle.ClassInitCheck:
+            {
+                var exactNamed = (INamedTypeSymbol)exact;
+                exactNamed = CoreLib.TryMap(exactNamed) ?? exactNamed;
+                var init = ClassInitFor(exactNamed)
+                    ?? throw new CompileError("CSLLVM0004", $"internal error: shared generic code requested {kind} for '{exactNamed}', which has no class initializer", null);
+                NoteClassInit(init.Type);
+                return kind == SharedHandle.ClassInitState ? init.State : init.Check.Fn;
+            }
+            default:
+                var layout = GetLayout((INamedTypeSymbol)exact);
+                NoteConstructed(layout.MethodTable); // objects of it exist: its vtable slots can be dispatched
+                return layout.MethodTable;
+        }
+    }
+
+    /// <summary>Did the canonical bodies of this exact class's canonical form ask for any handle?</summary>
+    private bool HasDictionarySlots(ClassLayout exact) =>
+        _sharedInstances.TryGetValue(exact.Type, out var instance) && instance.Dictionary.Slots.Count > 0;
+
+    /// <summary>
+    /// One constant per exact instantiation of a shared generic class: [its own method table, then the handle of each slot of its canonical
+    /// class]. Emitted with the method tables, once nothing is left to lower.
+    /// </summary>
+    private LLVMValueRef GenericDictionary(ClassLayout exact)
+    {
+        if (_genericDictionaries.TryGetValue(exact.Type, out var existing)) return existing;
+        _sharedDictionariesEmitted = true;
+        var entries = new List<LLVMValueRef> { exact.MethodTable };
+        if (_sharedInstances.TryGetValue(exact.Type, out var instance))
+        {
+            if (_pendingSharedFills.Count != 0 || instance.Entries.Count != instance.Dictionary.Slots.Count)
+                throw new CompileError("CSLLVM0004", $"internal error: the generic dictionary of '{exact.Type}' is emitted before it is filled", null);
+            entries.AddRange(instance.Entries);
+        }
+        var init = LlvmContext.ConstArray(Llvm.Ptr, [.. entries]);
+        var global = Module.AddGlobal(Mangler.TypeSymbol(exact.Type, "GDICT"), Native.LLVMTypeOf(init), init, constant: true, linkage: LLVMLinkage.Internal);
+        return _genericDictionaries[exact.Type] = global;
+    }
+
+    /// <summary>
+    /// The end-of-module guard (ADR 0026: markers are never observable): no instruction or constant refers to the method table of a type
+    /// that names a marker, and no global variable or type-name string does. A hit is an internal error, never a program that could show
+    /// "__Canon0" to its user.
+    /// </summary>
+    private void CheckSharedGenericLeaks()
+    {
+        if (!SharedGenerics) return;
+        if (!_canonMethodTable.IsNull)
+        {
+            var users = new SortedSet<string>(StringComparer.Ordinal);
+            // (through constant expressions and aggregates, up to the function or global that holds the use)
+            void Collect(LLVMValueRef value, int depth)
+            {
+                for (var use = Native.LLVMGetFirstUse(value); use != 0; use = Native.LLVMGetNextUse(use))
+                {
+                    var user = Native.LLVMGetUser(use);
+                    if (!Native.LLVMIsAInstruction(user).IsNull)
+                        users.Add(Native.LLVMGetValueName(Native.LLVMGetBasicBlockParent(Native.LLVMGetInstructionParent(user))));
+                    else if (!Native.LLVMIsAGlobalVariable(user).IsNull) users.Add("global " + Native.LLVMGetValueName(user));
+                    else if (depth < 8) Collect(user, depth + 1);
+                    else users.Add("(a constant)");
+                }
+            }
+            Collect(_canonMethodTable, 0);
+            if (users.Count > 0)
+                throw new CompileError("CSLLVM0004", "internal error: shared generic code uses the method table of a canonical marker in "
+                    + string.Join(", ", users.Take(8)) + (users.Count > 8 ? $" and {users.Count - 8} more" : ""), null);
+            Native.LLVMDeleteGlobal(_canonMethodTable);
+        }
+        for (var global = Native.LLVMGetFirstGlobal(Module.Ref); !global.IsNull; global = Native.LLVMGetNextGlobal(global))
+        {
+            var globalName = Native.LLVMGetValueName(global);
+            if (IsMarkerName(globalName))
+                throw new CompileError("CSLLVM0004", $"internal error: the global '{globalName}' names a canonical marker", null);
+            if (globalName.EndsWith("$GDICT.pending", StringComparison.Ordinal))
+                throw new CompileError("CSLLVM0004", $"internal error: unresolved method generic dictionary '{globalName}'", null);
+        }
+        foreach (var key in _globals.Keys)
+            if (key.StartsWith("c:", StringComparison.Ordinal) && IsMarkerName(key))
+                throw new CompileError("CSLLVM0004", $"internal error: the type-name string '{key[2..]}' names a canonical marker", null);
+    }
+
+    private static bool IsMarkerName(string name)
+    {
+        for (var at = name.IndexOf("__Canon", StringComparison.Ordinal); at >= 0; at = name.IndexOf("__Canon", at + 1, StringComparison.Ordinal))
+            if (at + 7 < name.Length && char.IsAsciiDigit(name[at + 7])) return true;
+        return false;
+    }
+}

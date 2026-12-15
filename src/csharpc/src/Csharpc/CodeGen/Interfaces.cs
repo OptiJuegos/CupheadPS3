@@ -1,0 +1,366 @@
+using System.Collections.Immutable;
+using Csharpc.Llvm;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.Operations;
+
+namespace Csharpc.CodeGen;
+
+/// <summary>
+/// Interface dispatch (docs/03-lowering.md#interfaces).
+///
+/// Every interface (user or library, each constructed generic interface separately) gets an
+/// identity "method table" global flagged CSRT_MT_INTERFACE. Every class method table carries an
+/// interface map: one { interface MT, slot table } entry per implemented interface, flattened over
+/// the class hierarchy and interface inheritance, where the slot table lists the implementing
+/// functions in the interface's member order.
+///
+///   call:  slots = csrt_interface_slots(obj, @IFoo.MT)   ; linear scan of a short map
+///          fn    = slots[index of member in IFoo]
+///
+/// When the receiver's static type is a concrete class (very common after monomorphization:
+/// `T : IComparable&lt;T&gt;` with T = Person) the call is devirtualized at compile time instead.
+/// </summary>
+public sealed partial class ModuleCodeGen
+{
+    private readonly Dictionary<INamedTypeSymbol, LLVMValueRef> _interfaceTables = new(SymbolEqualityComparer.Default);
+
+    private int _interfaceCallSites;
+
+    /// <summary>A call site's receiver cache for csrt_interface_slots_cached: one zeroed word (.bss).</summary>
+    public LLVMValueRef NewInterfaceCallSiteCache()
+    {
+        var cache = Module.AddGlobal($"csrt.icache.{_interfaceCallSites++}", Llvm.I64, Llvm.ConstInt(Llvm.I64, 0), linkage: LLVMLinkage.Private);
+        Native.LLVMSetAlignment(cache, 8);
+        return cache;
+    }
+
+    public LLVMValueRef InterfaceMethodTable(INamedTypeSymbol itf)
+    {
+        if (IsCanonDependent(itf)) return CanonMethodTable; // shared generic code: the exact table comes from a dictionary
+        itf = (INamedTypeSymbol)CoreLib.Unmap(TypeSubstitution.EraseTupleNames(itf, Compilation));
+        if (_interfaceTables.TryGetValue(itf, out var g)) return g;
+        if (TypeSubstitution.IsOpen(itf)) throw CompileError.Unsupported($"open generic interface '{itf}'", itf);
+        var init = Llvm.ConstStruct(LlvmContext.Null(Llvm.Ptr), CString(Mangler.MetadataName(itf)),
+            Llvm.ConstInt(Llvm.I32, 0), Llvm.ConstInt(Llvm.I32, 2 /* CSRT_MT_INTERFACE */),
+            LlvmContext.Null(Llvm.Ptr), Llvm.ConstInt(Llvm.I32, 0), Llvm.ConstInt(Llvm.I32, 0));
+        g = Module.AddGlobal(Mangler.TypeSymbol(itf, "IMT"), Native.LLVMTypeOf(init), init, constant: true, linkage: LLVMLinkage.Internal);
+        Native.LLVMSetAlignment(g, 8);
+        NoteInterfaceInstantiation(itf);
+        _interfaceTables[itf] = g;
+        if (_enumsAwaitingSpanFormattable.Count > 0 && itf is { Name: "ISpanFormattable", ContainingNamespace: { Name: "System", ContainingNamespace.IsGlobalNamespace: true } })
+        {
+            var waiting = _enumsAwaitingSpanFormattable.ToArray();
+            _enumsAwaitingSpanFormattable.Clear();
+            foreach (var add in waiting) add();
+        }
+        return g;
+    }
+
+    private readonly HashSet<INamedTypeSymbol> _interfaceBasesListed = new(SymbolEqualityComparer.Default);
+
+    /// <summary>
+    /// An interface that is a type argument of a variant interface (IEnumerable&lt;IDerived&gt; tested as
+    /// IEnumerable&lt;IBase&gt;) registers its base interfaces (all of them) at startup, so the runtime's variance
+    /// check sees IDerived : IBase (csrt.c argument_assignable). A side table: interface method tables'
+    /// own fields already hold their string and array slot tables (RefreshInterfaceTable).
+    /// </summary>
+    internal void RegisterInterfaceBases(IrBuilder b, INamedTypeSymbol itf)
+    {
+        itf = (INamedTypeSymbol)CoreLib.Unmap(TypeSubstitution.EraseTupleNames(itf, Compilation));
+        if (itf.AllInterfaces.IsEmpty || !_interfaceBasesListed.Add(itf)) return;
+        var bases = itf.AllInterfaces.Select(InterfaceMethodTable).ToArray();
+        var listInit = LlvmContext.ConstArray(Llvm.Ptr, bases);
+        var list = Module.AddGlobal(Mangler.TypeSymbol(itf, "IBASES"), Native.LLVMTypeOf(listInit), listInit, constant: true, linkage: LLVMLinkage.Internal);
+        var register = Runtime("csrt_register_interface_bases", Llvm.Void, Llvm.Ptr, Llvm.Ptr, Llvm.I32);
+        b.Call(register.Type, register.Fn, [InterfaceMethodTable(itf), list, Llvm.ConstInt(Llvm.I32, bases.Length)]);
+    }
+
+    /// <summary>Dispatchable members of one interface (not inherited ones), in slot order.</summary>
+    public static List<IMethodSymbol> InterfaceSlots(INamedTypeSymbol itf) =>
+        // Generic interface methods (generic virtual methods) have no slots: they'd need one per instantiation.
+        [.. itf.GetMembers().OfType<IMethodSymbol>().Where(m => !m.IsStatic && (m.IsAbstract || m.IsVirtual) && !m.IsGenericMethod)];
+
+    public static int InterfaceSlotIndex(INamedTypeSymbol itf, IMethodSymbol member)
+    {
+        var slots = InterfaceSlots(itf);
+        var index = slots.FindIndex(m => SymbolEqualityComparer.Default.Equals(m, member));
+        if (index < 0) index = slots.FindIndex(m => SymbolEqualityComparer.Default.Equals(m.OriginalDefinition, member.OriginalDefinition));
+        return index >= 0 ? index : throw CompileError.Unsupported($"interface member '{member}'", member);
+    }
+
+    /// <summary>
+    /// A class method table's interface map, whose slot tables FinishMethodTables fills: the interface
+    /// method tables are created now, so the builtin-type and variance registrations in main see them.
+    /// </summary>
+    private void EmitInterfaceMap(PendingMethodTable table)
+    {
+        var layout = table.Layout;
+        var interfaces = layout.Type.AllInterfaces;
+        if (interfaces.IsEmpty) return;
+        // The runtime's interface cache keeps a map index in 16 bits (csrt_interface_slots).
+        if (interfaces.Length >= 0x10000) throw CompileError.Unsupported($"type '{layout.Type}' implementing {interfaces.Length} interfaces", layout.Type);
+        var entryType = Llvm.Struct(Llvm.Ptr, Llvm.Ptr);
+        List<LLVMValueRef> entries = [];
+        foreach (var itf in interfaces)
+        {
+            var members = InterfaceSlots(itf);
+            var slotTable = Module.AddGlobal(Mangler.TypeSymbol(layout.Type, "ITBL" + entries.Count),
+                LlvmContext.Array(Llvm.Ptr, (ulong)members.Count), constant: true, linkage: LLVMLinkage.Internal);
+            Native.LLVMSetUnnamedAddress(slotTable, 2);
+            table.Interfaces.Add((itf, members, slotTable));
+            entries.Add(LlvmContext.ConstNamedStruct(entryType, InterfaceMethodTable(itf), slotTable));
+        }
+        var mapInit = LlvmContext.ConstArray(entryType, [.. entries]);
+        table.InterfaceMap = Module.AddGlobal(Mangler.TypeSymbol(layout.Type, "IMAP"), Native.LLVMTypeOf(mapInit), mapInit,
+            constant: true, linkage: LLVMLinkage.Internal);
+        Native.LLVMSetUnnamedAddress(table.InterfaceMap, 2);
+    }
+
+    private INamedTypeSymbol? ShadowedBaseOf(INamedTypeSymbol type)
+    {
+        for (var b = type.BaseType; b is not null; b = b.BaseType)
+            if (CoreLib.TryMap(b) is { } shadow) return shadow;
+        return null;
+    }
+
+    private LLVMValueRef ImplementationFor(ClassLayout layout, IMethodSymbol member) =>
+        ResolveInterfaceImplementation(layout, member).Fn;
+
+    /// <summary>
+    /// The runtime's rule where Roslyn's finds nothing: Roslyn maps an interface accessor through a property of the same
+    /// name, but IL whose properties were renamed (an obfuscated Rewired collection keeps get_Count, its property is not
+    /// Count) implements it the way the CLR maps it: a public virtual instance method with the member's name and signature.
+    /// </summary>
+    private static IMethodSymbol? MetadataImplementation(INamedTypeSymbol type, IMethodSymbol member)
+    {
+        if (member.MethodKind is not (MethodKind.PropertyGet or MethodKind.PropertySet or MethodKind.EventAdd or MethodKind.EventRemove)) return null;
+        for (var t = type; t is not null; t = t.BaseType)
+            foreach (var m in t.GetMembers(member.Name).OfType<IMethodSymbol>())
+                // Roslyn reports a `virtual final` metadata method as not virtual; the type loader already required it to be.
+                if (!m.IsStatic && m.DeclaredAccessibility == Accessibility.Public
+                    && SymbolEqualityComparer.Default.Equals(m.ReturnType, member.ReturnType)
+                    && m.Parameters.Select(p => p.Type).SequenceEqual(member.Parameters.Select(p => p.Type), SymbolEqualityComparer.Default))
+                    return m;
+        return null;
+    }
+
+    private (IMethodSymbol? Method, LLVMValueRef Fn) ResolveInterfaceImplementation(ClassLayout layout, IMethodSymbol member)
+    {
+        var impl = layout.Type.FindImplementationForInterfaceMember(member) as IMethodSymbol;
+        if (impl is not null) impl = CoreLib.Map(impl); // implemented by a shadowed library base class
+        // A class deriving from a shadowed library class (class Names : List<string>): reference assemblies
+        // don't list the base's explicit implementations, so ask the corelib shadow that implements it.
+        if ((impl is null || !IsUserMethod(impl)) && ShadowedBaseOf(layout.Type) is { } shadowBase
+            && shadowBase.FindImplementationForInterfaceMember(member) is IMethodSymbol shadowImpl)
+            impl = shadowImpl;
+        impl ??= MetadataImplementation(layout.Type, member);
+        if (impl is null)
+            return member.IsAbstract ? (null, LlvmContext.Null(Llvm.Ptr)) : (member, GetFunction(member).Fn); // default interface method
+        // A virtual implementation may be overridden further down: take this class's vtable entry.
+        if (impl.ContainingType.TypeKind != TypeKind.Interface && (impl.IsVirtual || impl.IsOverride || impl.IsAbstract)
+            && layout.SlotOf.TryGetValue(RootOf(impl), out var slot))
+            impl = layout.VTable[slot];
+        if (impl is null || impl.IsAbstract) return (null, LlvmContext.Null(Llvm.Ptr));
+        // A class deriving from CancellationTokenSource: IDisposable.Dispose is Dispose(true) through its vtable.
+        if (!IsUserMethod(impl) && IsRuntimeCancellationSource(impl.ContainingType) && impl.Name == "Dispose" && impl.Parameters.IsEmpty)
+            return (impl, RuntimeSlotFunction("csrt_cts_dispose_virtual"));
+        // A class deriving from WaitHandle: IDisposable.Dispose is Dispose(true) through its vtable (ModuleCodeGen.WaitHandles.cs).
+        if (!IsUserMethod(impl) && IsRuntimeWaitHandleBase(impl.ContainingType) && impl.Name == "Dispose" && impl.Parameters.IsEmpty)
+            return (impl, RuntimeSlotFunction("csrt_wait_handle_dispose"));
+        if (!IsUserMethod(impl)) return (null, LlvmContext.Null(Llvm.Ptr)); // e.g. object.ToString satisfying an interface
+        return (impl, SlotFunction(impl));
+    }
+}
+
+public sealed partial class FunctionCodeGen
+{
+    /// <summary>foreach-over-array plumbing goes through the array intrinsics, not interface dispatch.</summary>
+    private bool IsArrayEnumeration(IOperation receiver)
+    {
+        if (TryArrayEnumerator(receiver, out _)) return true;
+        var source = receiver;
+        while (source is IConversionOperation { Conversion.IsImplicit: true } c) source = c.Operand;
+        return TypeOf(source) is IArrayTypeSymbol;
+    }
+
+    /// <summary>
+    /// A struct's public method matching an interface member by name and arity. Corelib shadow structs
+    /// (List&lt;T&gt;.Enumerator...) implement the BCL interfaces by pattern rather than declaration.
+    /// </summary>
+    /// <summary>
+    /// The public instance method of a value type that implements an interface member by name and signature. A framework slice's struct
+    /// implements the interface over its own copy of the type (Guid : IEquatable&lt;its Guid&gt;), which Roslyn does not match with the
+    /// reference's IEquatable&lt;System.Guid&gt;; the overload whose parameter types are the member's (through the corelib's type map) is the
+    /// implementation, never another overload of the same arity (Equals(object) is not IEquatable&lt;Guid&gt;.Equals).
+    /// </summary>
+    private IMethodSymbol? PatternImplementation(ITypeSymbol type, IMethodSymbol member)
+    {
+        var candidates = type.GetMembers(member.Name).OfType<IMethodSymbol>()
+            .Where(m => !m.IsStatic && m.DeclaredAccessibility == Accessibility.Public && m.Parameters.Length == member.Parameters.Length).ToList();
+        ITypeSymbol Mapped(ITypeSymbol t) => S(t) is INamedTypeSymbol n ? _m.CoreLib.TryMap(n) ?? n : S(t);
+        return candidates.FirstOrDefault(m => m.Parameters.Select(p => Mapped(p.Type)).SequenceEqual(member.Parameters.Select(p => Mapped(p.Type)), SymbolEqualityComparer.Default))
+            ?? (candidates.Count == 1 ? candidates[0] : null);
+    }
+
+    /// <summary>Peels implicit conversions (boxing, upcasts to the interface) off a receiver.</summary>
+    internal IOperation ConcreteReceiver(IOperation receiver)
+    {
+        var source = receiver;
+        while (source is IConversionOperation { Conversion.IsImplicit: true, OperatorMethod: null } c && TypeOf(c.Operand) is { } t
+               && t.TypeKind is not TypeKind.TypeParameter)
+            source = c.Operand;
+        return source;
+    }
+
+    internal LLVMValueRef EmitInterfaceCall(IMethodSymbol target, IOperation receiver, ImmutableArray<IArgumentOperation> arguments,
+        LLVMValueRef[] extra, IInvocationOperation? invocation)
+    {
+        if (TryGuardedDefaultComparer(target, receiver, arguments, extra, invocation) is { } guarded) return guarded;
+        var concrete = ConcreteReceiver(receiver);
+        var staticType = TypeOf(concrete);
+        var canonicalReceiver = staticType is not null && _m.IsCanonDependent(staticType);
+        if (staticType is not null && !canonicalReceiver) target = InterfaceMemberOverShadow(staticType, target);
+
+        // Shared generic code (ADR 0026): a receiver typed by a canonical form (List<__Canon0>, __Canon0[]) is some exact instantiation at
+        // run time, so the call is dispatched through the object it is, never bound to the canonical form's own implementation (which may
+        // be a method the eligibility analysis kept exact: List<T>'s IEnumerable<T>.GetEnumerator boxes its struct enumerator).
+        if (canonicalReceiver && (staticType is IArrayTypeSymbol || _m.SharedGenericsInfo.IsMarker(staticType!)) && !_m.IsCanonDependent(target.ContainingType))
+            _m.RequestArrayInterface(target.ContainingType);
+        // Devirtualize when the receiver's type is known to be a class / primitive.
+        // Not when a subclass re-implements the interface: its implementation replaces the static type's for those objects.
+        if (staticType is not null && !canonicalReceiver && staticType.TypeKind is not (TypeKind.Interface or TypeKind.TypeParameter)
+            && !(target.IsGenericMethod && _m.IsCanonDependentMethod(target))
+            && !(staticType is INamedTypeSymbol { TypeKind: TypeKind.Class } receiverClass && _m.InterfaceReimplementedBelow(receiverClass, target.ContainingType))
+            && (staticType.FindImplementationForInterfaceMember(target) as IMethodSymbol
+                ?? (staticType.IsValueType ? PatternImplementation(staticType, target) : null)) is IMethodSymbol impl)
+        {
+            // A generic virtual method (`constrained. TDecoder callvirt IBase64Decoder<T>::Wrapper<TDecoder>` in Base64's IL): Roslyn answers
+            // with the implementing method's definition, which takes the call's own type arguments, or its body would be lowered open.
+            if (impl.IsGenericMethod && target.IsGenericMethod && SymbolEqualityComparer.Default.Equals(impl, impl.ConstructedFrom)
+                && impl.TypeParameters.Length == target.TypeArguments.Length)
+                impl = impl.Construct([.. target.TypeArguments.Select(a => S(a))]);
+            if (_m.IsUserMethod(impl) && impl.ContainingType.TypeKind == TypeKind.Class)
+            {
+                var self = EmitValue(concrete);
+                return EmitUserCall(impl, self, concrete is IInstanceReferenceOperation, arguments, isVirtual: true, extra.Length > 0 ? extra : null, receiver: concrete);
+            }
+            // Constrained call on a struct (e.g. `using`/foreach disposing a struct enumerator): no boxing,
+            // `this` is the receiver's address.
+            if (_m.IsUserMethod(impl) && impl.ContainingType.IsValueType)
+                return EmitUserCall(impl, AddressOrSpill(concrete), selfIsNonNull: true, arguments, isVirtual: false, extra.Length > 0 ? extra : null);
+            if (invocation is not null && Intrinsics.TryGet(impl, out var handler)) return handler(this, invocation);
+            // Vector128<T> through an interface it implements (IEquatable<Vector128<T>>.Equals over a TVector in generic code): its own lowering.
+            if (invocation is not null && IsSimdStruct(staticType))
+                return EmitSimd(impl, (INamedTypeSymbol)staticType, EmitValue(concrete),
+                    [.. invocation.Arguments.OrderBy(a => a.Parameter!.Ordinal).Select(a => EmitArgument(a, impl))], invocation);
+            if (invocation is not null && BclValueTypes.TryGet(impl, out var bcl)) return CallBcl(bcl, impl, concrete, invocation.Arguments, invocation);
+            // A corelib [ShadowInstance] member implementing it (int.TryFormat for ISpanFormattable...).
+            // (Value types only: a class's shadow member may itself make the interface call, as Array.GetEnumerator does.)
+            if (invocation is not null && staticType.IsValueType && !_m.IsUserMethod(impl) && _m.CoreLib.Map(impl) is var mappedImpl
+                && !SymbolEqualityComparer.Default.Equals(mappedImpl, impl) && _m.IsUserMethod(mappedImpl) && CoreLib.IsInstanceShadow(mappedImpl))
+                return EmitUserCall(mappedImpl, EmitValue(concrete), selfIsNonNull: true, invocation.Arguments, isVirtual: false, extra.Length > 0 ? extra : null);
+            // IEquatable<T>.Equals on a primitive (MemoryExtensions' IL over a Span<nuint>, `where T : IEquatable<T>`): its value equality,
+            // as Equals(T) is (NaN equals NaN for the floating-point types).
+            if (invocation is not null && target is { Name: "Equals", ContainingType: { Name: "IEquatable", Arity: 1 } } && target.Parameters.Length == 1
+                && staticType.SpecialType is >= SpecialType.System_Boolean and <= SpecialType.System_Double or SpecialType.System_IntPtr or SpecialType.System_UIntPtr)
+                return EqualsOf(staticType, EmitValue(concrete), Coerce(EmitValue(invocation.Arguments[0].Value), TypeOf(invocation.Arguments[0].Value), staticType), invocation);
+            // A built-in value type's own member served from its CoreLib IL (decimal.TryFormat for ISpanFormattable, the slicer's `this.`
+            // host roots): called directly on the receiver's address. Boxing and dispatching instead would reach the boxed type's slot, which
+            // for these interfaces is a corelib thunk that makes this same constrained call again (endless recursion).
+            if (invocation is not null && extra.Length == 0 && staticType.IsValueType && !_m.IsUserMethod(impl) && HostedBuiltinInstanceMember(impl) is { } hostedImpl)
+                return EmitHostedInstanceCall(hostedImpl, impl, concrete, invocation.Arguments);
+            if (staticType.IsValueType && !ModuleCodeGen.PrimitiveSlotSupported(staticType, target.ContainingType, target))
+                throw CompileError.Unsupported($"interface call '{target}' on value type '{staticType}'", receiver);
+        }
+        // A primitive used through an interface csharpc gives boxed primitives (IComparable, IFormattable...):
+        // what `constrained.` does for a value type without a direct implementation path here.
+        LLVMValueRef? boxed = staticType is { IsValueType: true } primitive && ModuleCodeGen.PrimitiveSlotSupported(primitive, target.ContainingType, target)
+            ? Box(EmitValue(concrete), primitive, receiver) : null;
+
+        // Arrays / strings statically known: call the corelib helper directly (no runtime lookup).
+        if (!canonicalReceiver && staticType is IArrayTypeSymbol { Rank: 1 } staticArray && target.ContainingType is { } arrayItf
+            && !_m.IsCanonDependent(arrayItf)
+            && _m.ArrayInterfaceHelper(arrayItf, target, staticArray.ElementType) is { } arrayHelper)
+            return CallBuiltinHelper(arrayHelper, concrete, arguments, extra, target);
+        if (staticType?.SpecialType == SpecialType.System_String && !_m.IsCanonDependent(target.ContainingType)
+            && _m.StringInterfaceHelper(target.ContainingType, target) is { } stringHelper)
+            return CallBuiltinHelper(stringHelper, concrete, arguments, extra, target);
+
+        var receiverValue = boxed ?? EmitValue(receiver);
+        // A struct value no path above handles (IL's `constrained.` call on a corelib struct that lacks the interface):
+        // an explicit error rather than dispatching on the struct as if it were an object.
+        if (boxed is null && !receiverValue.Type.IsPointer)
+            throw CompileError.Unsupported($"interface call '{target}' on value type '{staticType}'", receiver);
+        if (boxed is null) NullCheck(receiverValue);
+        var args = new LLVMValueRef[1 + target.Parameters.Length];
+        args[0] = receiverValue;
+        foreach (var argument in arguments) args[1 + argument.Parameter!.Ordinal] = EmitArgument(argument, target);
+        for (var i = 0; i < extra.Length; i++) args[args.Length - extra.Length + i] = extra[i];
+        return InterfaceDispatch(target, receiverValue, args);
+    }
+
+    private LLVMValueRef CallBuiltinHelper(IMethodSymbol helper, IOperation receiver, ImmutableArray<IArgumentOperation> arguments,
+        LLVMValueRef[] extra, IMethodSymbol target)
+    {
+        var self = EmitValue(receiver);
+        NullCheck(self);
+        var args = new LLVMValueRef[1 + target.Parameters.Length];
+        args[0] = self;
+        foreach (var argument in arguments) args[1 + argument.Parameter!.Ordinal] = EmitArgument(argument, target);
+        for (var i = 0; i < extra.Length; i++) args[args.Length - extra.Length + i] = extra[i];
+        return DirectCall(helper, args);
+    }
+
+    /// <summary>A generic interface method: a closed-world type switch (ModuleCodeGen.GenericInterfaces.cs).</summary>
+    private LLVMValueRef GenericInterfaceCall(IMethodSymbol target, LLVMValueRef self, LLVMValueRef[] args)
+    {
+        _m.NoteVirtualCall(target);
+        if (_m.IsCanonDependentMethod(target))
+        {
+            var dispatcherFn = LoadSharedHandle(SharedHandle.GenericVirtualDispatcher, target);
+            return _b.Call(_m.FunctionTypeOf(target, includeInstantiating: false), dispatcherFn, args);
+        }
+        var dispatcher = _m.GenericInterfaceDispatcherFor(target);
+        return _b.Call(dispatcher.Type, dispatcher.Fn, args);
+    }
+
+    /// <summary>The slot table of <paramref name="itf"/> in the receiver's interface map, through this call site's cache.</summary>
+    internal LLVMValueRef InterfaceSlotTable(LLVMValueRef self, INamedTypeSymbol itf) =>
+        CallRuntime("csrt_interface_slots_cached", L.Ptr, [L.Ptr, L.Ptr, L.Ptr], self, _m.InterfaceMethodTable(itf), _m.NewInterfaceCallSiteCache());
+
+    private LLVMValueRef InterfaceDispatch(IMethodSymbol target, LLVMValueRef self, LLVMValueRef[] args)
+    {
+        if (target.IsGenericMethod) return GenericInterfaceCall(target, self, args);
+        var itf = target.ContainingType;
+        var index = ModuleCodeGen.InterfaceSlotIndex(itf, target);
+        // Shared generic code (ADR 0026, step 3b-2): an interface over T (IEqualityComparer<__Canon0>) is a different interface per exact
+        // instantiation. Its identity comes from the dictionary, and the dispatch is noted for every exact instantiation, so each one's
+        // implementations are lowered and its interface-map slots filled. One site sees several interfaces, possibly on the same
+        // receiver class (a class implementing IComparer<string> and IComparer<Animal>), so a cache hit also checks the interface.
+        if (_m.IsCanonDependent(itf))
+        {
+            var handle = SharedHandleOf(SharedHandle.Interface, itf)!.Value;
+            if (!_instantiatingArgument.IsNull) _m.NoteSharedMethodInterfaceDispatch(_method!, target, index);
+            else _m.NoteSharedInterfaceDispatch(_m.GetLayout(_method!.ContainingType).Type, target, index);
+            var cached = CallRuntime("csrt_interface_slots_cached_shared", L.Ptr, [L.Ptr, L.Ptr, L.Ptr], self, handle, _m.NewInterfaceCallSiteCache());
+            var sharedSlot = _b.InBoundsGep(L.I8, cached, [L.ConstUInt(L.I64, (ulong)index * T.PointerSize)], "islot");
+            var sharedFn = _b.Load(L.Ptr, sharedSlot, "ifn");
+            return _b.Call(_m.FunctionTypeOf(target), sharedFn, args);
+        }
+        _m.NoteInterfaceDispatch(itf, index);
+        _m.NoteVirtualCall(target);
+        // Through the slot's stub (ModuleCodeGen.InterfaceStubs.cs): guarded direct calls, then this site's cache.
+        // Not in the corelib: its collections are tuned for LLVM's inliner, and the guards' code on their
+        // rarely taken custom-comparer paths kept Dictionary's Hash out of hot loops (wordfreq: +14 % executed
+        // instructions even with the cached path out of line).
+        if (_method is null || !CoreLib.IsCoreLib(_method))
+        {
+            var stub = _m.InterfaceCallStubFor(itf, index, target, _m.FunctionTypeOf(target));
+            return _b.Call(stub.Type, stub.Fn, [.. args, _m.NewInterfaceCallSiteCache()]);
+        }
+        var slots = InterfaceSlotTable(self, itf);
+        var slotAddress = _b.InBoundsGep(L.I8, slots, [L.ConstUInt(L.I64, (ulong)index * T.PointerSize)], "islot");
+        var fn = _b.Load(L.Ptr, slotAddress, "ifn");
+        return _b.Call(_m.FunctionTypeOf(target), fn, args);
+    }
+}

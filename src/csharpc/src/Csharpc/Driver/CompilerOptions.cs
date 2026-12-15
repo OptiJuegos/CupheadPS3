@@ -1,0 +1,423 @@
+namespace Csharpc.Driver;
+
+public enum EmitKind { Exe, Obj, Asm, LlvmIr, LlvmBc }
+
+/// <summary>NativeAOT's NativeLib: none (an executable), a shared library, or a static archive (docs/04-runtime.md, "Native hosting").</summary>
+public enum NativeLibKind { None, Shared, Static }
+
+public sealed record CompilerOptions
+{
+    public List<string> Inputs { get; } = [];
+    public string? Output { get; set; }
+    public EmitKind Emit { get; set; } = EmitKind.Exe;
+    public int OptLevel { get; set; } = 2;
+    /// <summary>0 = optimize for speed, 1 = -Os, 2 = -Oz (smallest).</summary>
+    public int SizeLevel { get; set; }
+    /// <summary>Strip symbols from executables (null = default: strip unless -g).</summary>
+    public bool? Strip { get; set; }
+    /// <summary>Link a fully static executable (no libc.so at run time).</summary>
+    public bool Static { get; set; }
+    public string? Target { get; set; }
+    public string? Cpu { get; set; }
+    public string? Features { get; set; }
+    public bool DumpCfg { get; set; }
+    /// <summary>Print the decoded IL blocks of methods compiled from IL (--dump-il).</summary>
+    public bool DumpIl { get; set; }
+    /// <summary>--il-survey: lower every non-generic method of the IL assemblies, reachable or not (tools/il-survey).</summary>
+    public bool IlSurvey { get; set; }
+    /// <summary>--il-survey=A,B: survey only these IL assemblies (default: all of them).</summary>
+    public List<string> IlSurveyAssemblies { get; } = [];
+    /// <summary>--il-survey-shard i/n: survey only the types whose name hashes to shard i of n (bounded memory on large assemblies).</summary>
+    public (int Index, int Count) IlSurveyShard { get; set; } = (0, 1);
+    /// <summary>Assemblies without sources (-r): bound against and compiled from IL (docs/adr/0010-il-frontend.md).</summary>
+    public List<string> References { get; } = [];
+    /// <summary>Exact app-local IL types required through reflection, one assembly name and metadata type name per tab-separated line.</summary>
+    public List<string> ReflectionRootFiles { get; } = [];
+    /// <summary>
+    /// --directpinvoke (NativeAOT's ILC option, MSBuild item DirectPInvoke): library names ("foo") or single entry points
+    /// ("foo!entry") whose [DllImport]s are direct calls resolved by the linker, not dlopen at run time.
+    /// </summary>
+    public List<string> DirectPInvokes { get; } = [];
+    /// <summary>--directpinvokelist (MSBuild item DirectPInvokeList): text files with one DirectPInvoke entry per line.</summary>
+    public List<string> DirectPInvokeLists { get; } = [];
+    /// <summary>--native-library (MSBuild item NativeLibrary): static archives, objects or libraries added to the link line.</summary>
+    public List<string> NativeLibraries { get; } = [];
+    /// <summary>--native-system-library (MSBuild item NativeSystemLibrary): system libraries linked by name (-l&lt;name&gt;).</summary>
+    public List<string> NativeSystemLibraries { get; } = [];
+    /// <summary>--linker-arg (MSBuild item LinkerArg): extra arguments for the linker driver.</summary>
+    public List<string> LinkerArgs { get; } = [];
+    /// <summary>
+    /// --nativelib (MSBuild NativeLib=Shared|Static): a library entered through its [UnmanagedCallersOnly(EntryPoint)] exports.
+    /// The command line gives a shared library, or a static archive when the output is named *.a / *.lib.
+    /// </summary>
+    public NativeLibKind NativeLib { get; set; }
+    /// <summary>--splitinit (MSBuild CustomNativeMain=true): the program's entry is __managed__Main, the host's main calls it.</summary>
+    public bool SplitInit { get; set; }
+    /// <summary>--exportsfile:&lt;file&gt; (MSBuild ExportsFile): where the list of exported symbols is written (an ELF version script,
+    /// an Apple exported-symbols list or a Windows .def), as ILC writes it; the link uses it.</summary>
+    public string? ExportsFile { get; set; }
+    /// <summary>--export-unmanaged-entrypoints (MSBuild IlcExportUnmanagedEntrypoints): the exports go into the exports file.</summary>
+    public bool ExportUnmanagedEntryPoints { get; set; }
+    /// <summary>--generateunmanagedentrypoints:&lt;assembly&gt;[,HIDDEN] (MSBuild item UnmanagedEntryPointsAssembly).</summary>
+    public List<string> UnmanagedEntryPointAssemblies { get; } = [];
+    /// <summary>--framework-il: shared-framework assemblies forced to compile from IL (docs/adr/0013-framework-il.md).</summary>
+    public List<string> FrameworkIl { get; } = [];
+    /// <summary>--il-first (or $CSHARPC_IL_FIRST): shared-framework assemblies whose corelib shadows are dropped so they compile from IL (docs/adr/0023-framework-il-first.md).</summary>
+    public List<string> IlFirst { get; } = [];
+    /// <summary>--framework-il none: no automatic choice of framework assemblies to compile from IL.</summary>
+    public bool FrameworkIlAutomatic { get; set; } = true;
+    /// <summary>--framework: shared frameworks besides Microsoft.NETCore.App (a project's &lt;FrameworkReference&gt;).</summary>
+    public List<string> SharedFrameworks { get; } = [];
+    /// <summary>
+    /// --corelib il|source: the corelib as a precompiled IL assembly lowered through the IL front-end
+    /// (docs/adr/0015-corelib-il.md), or parsed and bound from its C# sources in every compilation.
+    /// </summary>
+    public bool CoreLibIl { get; set; } = Environment.GetEnvironmentVariable("CSHARPC_CORELIB") != "source"
+        // CSHARPC_CHECK_CORELIB=1 validates the corelib's sources inside a program's compilation.
+        && Environment.GetEnvironmentVariable("CSHARPC_CHECK_CORELIB") != "1";
+    /// <summary>Emit DWARF debug info (-g; implied by -c Debug).</summary>
+    public bool Debug { get; set; }
+    public bool DebugExplicit { get; set; }
+    public bool Verbose { get; set; }
+    /// <summary>
+    /// --stack-traces: record stack traces even when the program never turns an exception into text
+    /// (they then appear in the unhandled-exception report on stderr). Otherwise automatic.
+    /// </summary>
+    public bool StackTraces { get; set; }
+    /// <summary>
+    /// --allow-unsupported (MSBuild: CsharpcAllowUnsupported=true): a porting aid, never the default (#295). A method csharpc can't
+    /// compile is linked as a stub that throws NotSupportedException with the diagnostic's text, reported as a warning instead.
+    /// </summary>
+    public bool AllowUnsupported { get; set; }
+    /// <summary>
+    /// --shared-generics / --no-shared-generics (or CSHARPC_SHARED_GENERICS=0 to disable): compile generic code over reference
+    /// types once per canonical form (ADR 0026). On by default; --no-shared-generics stays for one release as a way back.
+    /// </summary>
+    public bool SharedGenerics { get; set; } = Environment.GetEnvironmentVariable("CSHARPC_SHARED_GENERICS") != "0";
+    public bool ShowWarnings { get; set; }
+    public bool ImplicitUsings { get; set; } = true;
+    public HardeningLevel Hardening { get; set; } = HardeningLevel.Default;
+    /// <summary>Sanitizers for the C runtime (e.g. "address,undefined"); test builds only.</summary>
+    public string? Sanitize { get; set; } = Environment.GetEnvironmentVariable("CSHARPC_SANITIZE") is { Length: > 0 } s ? s : null;
+    public bool RuntimeLto { get; set; } = Environment.GetEnvironmentVariable("CSHARPC_NO_RUNTIME_LTO") != "1";
+    /// <summary>Objects and delegates that do not escape their function live in its stack frame (-O1 and up; #457).</summary>
+    public bool StackAllocation { get; set; } = Environment.GetEnvironmentVariable("CSHARPC_NO_STACK_ALLOCATION") != "1";
+    /// <summary>
+    /// Emit heap write barriers and build the runtime with the nursery as the default collector
+    /// (CSHARPC_GC_NURSERY=1 / --gc-nursery). Off by default: barriers inflate binaries past the
+    /// size budgets and slow churn on coarse per-chunk cards (docs/adr/0004).
+    /// </summary>
+    /// <summary>
+    /// The program turns event sources on (EventSourceSupport=true): the runtime is compiled with its event points (runtime/events.c,
+    /// -DCSRT_RUNTIME_EVENTS), which a default build never carries. Set by the compiler from the program's runtime configuration.
+    /// </summary>
+    public bool RuntimeEvents { get; set; }
+    public bool GcNursery { get; set; } = Environment.GetEnvironmentVariable("CSHARPC_GC_NURSERY") == "1";
+    /// <summary>
+    /// The concurrent marker's write barrier (CSHARPC_GC_CONCURRENT=1 / --gc-concurrent; docs/adr/0020):
+    /// a flag test per heap reference store. Experimental, off by default; not on wasm32 (no threads).
+    /// </summary>
+    public bool GcConcurrent { get; set; } = Environment.GetEnvironmentVariable("CSHARPC_GC_CONCURRENT") == "1";
+    public List<string> Defines { get; } = [];
+    public string CC { get; set; } = Environment.GetEnvironmentVariable("CSHARPC_CC") ?? "clang";
+    /// <summary>A .csproj to evaluate instead of loose files (drop-in mode).</summary>
+    public string? Project { get; set; }
+    /// <summary>
+    /// Debug (default) or Release, as in `dotnet build`/`dotnet run`: selects the #if symbols
+    /// (DEBUG/RELEASE) and project properties only. Optimization and debug info have their own
+    /// options, so the default build is a Debug-configured program at -O2.
+    /// </summary>
+    public string Configuration { get; set; } = "Debug";
+    public bool OptLevelExplicit { get; set; }
+    public Dictionary<string, string> Properties { get; } = [];
+    /// <summary>
+    /// The program as an assembly built by csc (`csharpc app.dll`): everything, Main included, is lowered
+    /// from its IL (docs/adr/0010-il-frontend.md, "The program as IL"); null for source and project input.
+    /// </summary>
+    public string? MainAssembly { get; set; }
+    /// <summary>Default output name when the input is a project or an assembly (its AssemblyName).</summary>
+    public string? DefaultOutputName { get; set; }
+
+    public const string Usage = """
+        csharpc — a C# compiler front-end for LLVM
+
+        Usage: csharpc [options] <file.cs>...
+               csharpc [options] <app.dll | app.exe>              (a program built by csc, compiled from its IL)
+               csharpc [options] [<project.csproj> | <directory>]   (drop-in: compiles a .NET project)
+
+        Options:
+          -o, --output <path>    Output file, or directory (trailing '/' or existing dir) for <AssemblyName>
+          -c, --configuration <c> Debug (default) | Release, like dotnet: #if symbols and project properties only
+          -p:<Name>=<Value>      MSBuild global property used when evaluating a project
+          --emit <kind>          exe (default) | obj | asm | llvm-ir | llvm-bc
+          -O0 | -O1 | -O2 | -O3  Optimization level (default: -O2)
+          -Os | -Oz              Optimize for size (-Oz: smallest), at -O2 speed otherwise
+          --strip | --no-strip   Strip symbols from the executable (default: strip unless -g)
+          --static               Link a fully static executable (no shared libc at run time)
+          -g, --debug            Emit DWARF debug info (C# source-level debugging with gdb/lldb)
+          -g0                    No debug info (default)
+          --target <triple>      Target triple (default: host)
+          --cpu <name>           Target CPU: native, x86-64-v3, znver4, ... (default: best x86-64-vN the host supports; host CPU on AArch64)
+          --features <list>      Extra LLVM target features, e.g. +avx512f
+          -D <symbol>            Define a preprocessor symbol
+          -r, --reference <dll>  Reference an assembly that ships only IL; reachable code is compiled from its IL
+          --reflection-root-file <path>  Keep exact IL types (assembly<TAB>type[<TAB>metadata|allocation|serialized|members|all|list|array|xml|list-xml])
+                                         serialized: field/constructor metadata; list/array: row names the element type (@bcl for scalars)
+                                         xml: all plus bounded public XML member type graph; list-xml: list plus XML reflection metadata
+          --directpinvoke <name> Bind [DllImport("name")] (or "name!entry") directly: the linker resolves it, as NativeAOT's
+                                 <DirectPInvoke Include="name" />; use with --native-library to link the library statically
+          --directpinvokelist <file>  A file with one --directpinvoke entry per line (<DirectPInvokeList>)
+          --native-library <file>  Add a static archive, object or library to the link (<NativeLibrary Include="file" />)
+          --native-system-library <name>  Link a system library by name, -l<name> (<NativeSystemLibrary Include="name" />)
+          --linker-arg <arg>     Pass an extra argument to the linker driver (<LinkerArg Include="arg" />)
+          --nativelib            Build a native library, as NativeAOT's <NativeLib>: a shared library, or a static archive
+                                 when -o names a .a/.lib; entered through [UnmanagedCallersOnly(EntryPoint = "...")] exports
+          --generateunmanagedentrypoints:<assembly>[,HIDDEN]
+                                 Export the [UnmanagedCallersOnly(EntryPoint)] methods of this assembly too
+                                 (<UnmanagedEntryPointsAssembly Include="..." />; HIDDEN: hidden visibility)
+          --splitinit            The host provides main (<CustomNativeMain>true</CustomNativeMain>): the program's entry is
+                                 int __managed__Main(int argc, char** argv), linked with the host's objects (--native-library)
+          --exportsfile:<file>   Write the exported symbols there (version script / exported-symbols list) and link with it
+          --export-unmanaged-entrypoints  List the exports in the exports file (default for a shared library)
+          --framework-il <names> Compile these shared-framework assemblies from their IL (comma-separated);
+                                 'none' turns off the automatic choice (assemblies the program uses that
+                                 csharpc's corelib does not implement)
+          --il-first <names>     Opt-in: drop the corelib's shadows of these shared-framework assemblies (comma-separated;
+                                 also $CSHARPC_IL_FIRST) so they compile from the framework's IL (to measure a library before its shadow goes)
+          --framework <name>     Also reference this shared framework, like <FrameworkReference> in a project
+                                 (Microsoft.AspNetCore.App); its assemblies are compiled from IL
+          --corelib <il|source>  Lower the corelib from its precompiled IL (cached) or bind its C# sources
+                                 (default: il, or $CSHARPC_CORELIB)
+          --no-implicit-usings   Don't add the SDK's implicit global usings
+          --no-runtime-lto       Link the runtime as objects instead of LTO-ing its bitcode
+          --no-stack-allocation  Heap-allocate every object (no escape analysis; -O1 and up place objects
+                                 that do not escape their method in its stack frame)
+          --gc-concurrent        Emit the concurrent marker's write barrier (experimental, docs/adr/0020)
+          --gc-nursery           Emit heap write barriers and enable the non-moving nursery by default
+                                 (also CSHARPC_GC_NURSERY=1; off by default — see docs/adr/0004)
+          --shared-generics      Shared generic code for reference types (ADR 0026; default)
+          --no-shared-generics   Compile every reference-type generic instantiation separately
+          --stack-traces         Record stack traces in every program (default: only programs that print
+                                 an exception or read Exception.StackTrace)
+          --allow-unsupported    Porting aid: link even when methods use constructs csharpc can't compile yet; each such
+                                 method throws NotSupportedException with the diagnostic's text when called (the
+                                 diagnostics are printed as warnings). Never on by default
+          --hardening <level>    none | default (full RELRO, NX, stack probes, hardened runtime) | max (+ CET IBT/SHSTK or BTI/PAC, SLH)
+          --sanitize <list>      Build the runtime with sanitizers, e.g. address,undefined (testing; $CSHARPC_SANITIZE)
+          --cc <path>            C compiler used as linker driver (default: $CSHARPC_CC or clang)
+          --dump-cfg             Print Roslyn's control-flow graphs (csharpc's "MIR")
+          --dump-il              Print the IL blocks of methods compiled from IL
+          --il-survey            Also lower every non-generic method of the referenced IL assemblies (tools/il-survey)
+          --il-survey=<names>    The same, for these IL assemblies only (comma-separated)
+          --il-survey-shard <i>/<n>  Survey only the types in shard i of n (by a stable hash of the type name)
+          --intrinsics           List the library members csharpc implements
+          -j, --jobs <n>         Threads one compilation may use (default: $CSHARPC_THREADS or the processor count)
+          -W                     Show Roslyn warnings
+          -v, --verbose          Print pipeline phases and timings
+          --version              Print version information
+          -h, --help             Show this help
+        """;
+
+    /// <summary>Returns null and prints the reason on invalid arguments.</summary>
+    public static CompilerOptions? Parse(string[] args, out bool exitEarly)
+    {
+        exitEarly = false;
+        var o = new CompilerOptions();
+        for (var i = 0; i < args.Length; i++)
+        {
+            var a = args[i];
+            string Next() => i + 1 < args.Length ? args[++i] : throw new ArgumentException($"missing value for '{a}'");
+            switch (a)
+            {
+                case "-h" or "--help": Console.WriteLine(Usage); exitEarly = true; return o;
+                case "--version": Console.WriteLine($"csharpc {typeof(CompilerOptions).Assembly.GetName().Version} (LLVM C API, Roslyn front-end)"); exitEarly = true; return o;
+                case "--intrinsics":
+                    foreach (var k in CodeGen.Intrinsics.All) Console.WriteLine(k);
+                    exitEarly = true;
+                    return o;
+                case "-o" or "--output": o.Output = Next(); break;
+                case "--emit":
+                    o.Emit = Next() switch
+                    {
+                        "exe" or "link" => EmitKind.Exe,
+                        "obj" => EmitKind.Obj,
+                        "asm" => EmitKind.Asm,
+                        "llvm-ir" or "ll" => EmitKind.LlvmIr,
+                        "llvm-bc" or "bc" => EmitKind.LlvmBc,
+                        var k => throw new ArgumentException($"unknown --emit kind '{k}'"),
+                    };
+                    break;
+                case "-O0" or "-O1" or "-O2" or "-O3": o.OptLevel = a[2] - '0'; o.OptLevelExplicit = true; break;
+                case "-Os" or "-Oz": o.OptLevel = 2; o.SizeLevel = a == "-Os" ? 1 : 2; o.OptLevelExplicit = true; break;
+                case "--strip": o.Strip = true; break;
+                case "--no-strip": o.Strip = false; break;
+                case "--static": o.Static = true; break;
+                case "-c" or "--configuration": o.Configuration = Next(); break;
+                case var _ when a.StartsWith("-p:", StringComparison.Ordinal) || a.StartsWith("/p:", StringComparison.Ordinal):
+                {
+                    var kv = a[3..];
+                    var eq = kv.IndexOf('=');
+                    if (eq <= 0) throw new ArgumentException($"expected -p:Name=Value, got '{a}'");
+                    o.Properties[kv[..eq]] = kv[(eq + 1)..];
+                    break;
+                }
+                case "--target": o.Target = Next(); break;
+                case "--cpu": o.Cpu = Next(); break;
+                case "--features": o.Features = Next(); break;
+                case "-D": o.Defines.Add(Next()); break;
+                case "-r" or "--reference": o.References.Add(Path.GetFullPath(Next())); break;
+                // NativeAOT's ILC spells these --directpinvoke:<name>; both forms work.
+                case "--directpinvoke": o.DirectPInvokes.Add(Next()); break;
+                case var _ when a.StartsWith("--directpinvoke:", StringComparison.Ordinal): o.DirectPInvokes.Add(a["--directpinvoke:".Length..]); break;
+                case "--directpinvokelist": o.DirectPInvokeLists.Add(Path.GetFullPath(Next())); break;
+                case var _ when a.StartsWith("--directpinvokelist:", StringComparison.Ordinal): o.DirectPInvokeLists.Add(Path.GetFullPath(a["--directpinvokelist:".Length..])); break;
+                // NativeAOT's ILC options for hosting (docs/04-runtime.md, "Native hosting"), in its spelling (and with a space).
+                case "--nativelib": o.NativeLib = NativeLibKind.Shared; break;
+                case "--splitinit": o.SplitInit = true; break;
+                case "--exportsfile": o.ExportsFile = Path.GetFullPath(Next()); break;
+                case var _ when a.StartsWith("--exportsfile:", StringComparison.Ordinal): o.ExportsFile = Path.GetFullPath(a["--exportsfile:".Length..]); break;
+                case "--export-unmanaged-entrypoints": o.ExportUnmanagedEntryPoints = true; break;
+                case "--generateunmanagedentrypoints": o.UnmanagedEntryPointAssemblies.Add(Next()); break;
+                case var _ when a.StartsWith("--generateunmanagedentrypoints:", StringComparison.Ordinal):
+                    o.UnmanagedEntryPointAssemblies.Add(a["--generateunmanagedentrypoints:".Length..]);
+                    break;
+                case "--native-library": o.NativeLibraries.Add(Path.GetFullPath(Next())); break;
+                case "--native-system-library": o.NativeSystemLibraries.Add(Next()); break;
+                case "--linker-arg": o.LinkerArgs.Add(Next()); break;
+                case "--framework-il":
+                    foreach (var name in Next().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                        if (name.Equals("none", StringComparison.OrdinalIgnoreCase)) o.FrameworkIlAutomatic = false;
+                        else o.FrameworkIl.Add(name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ? name[..^4] : name);
+                    break;
+                case "--il-first":
+                    o.IlFirst.AddRange(Next().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+                    break;
+                case "--framework":
+                    o.SharedFrameworks.Add(Next());
+                    break;
+                case "--reflection-root-file":
+                    o.ReflectionRootFiles.Add(Path.GetFullPath(Next()));
+                    break;
+                case var _ when a.StartsWith("-r:", StringComparison.Ordinal) || a.StartsWith("/r:", StringComparison.Ordinal):
+                    o.References.Add(Path.GetFullPath(a[3..]));
+                    break;
+                case "--corelib":
+                    o.CoreLibIl = Next() switch
+                    {
+                        "il" => true,
+                        "source" => false,
+                        var other => throw new ArgumentException($"--corelib: expected 'il' or 'source', got '{other}'"),
+                    };
+                    break;
+                case "--no-implicit-usings": o.ImplicitUsings = false; break;
+                case "--no-runtime-lto": o.RuntimeLto = false; break;
+                case "--no-stack-allocation": o.StackAllocation = false; break;
+                case "--gc-nursery": o.GcNursery = true; break;
+                case "--gc-concurrent": o.GcConcurrent = true; break;
+                case "--stack-traces": o.StackTraces = true; break;
+                case "--allow-unsupported": o.AllowUnsupported = true; break;
+                case "--shared-generics": o.SharedGenerics = true; break;
+                case "--no-shared-generics": o.SharedGenerics = false; break;
+                case "--hardening": o.Hardening = Driver.Hardening.Parse(Next()); break;
+                case "--sanitize": o.Sanitize = Next(); break;
+                case var _ when a.StartsWith("--sanitize="): o.Sanitize = a["--sanitize=".Length..]; break;
+                case var _ when a.StartsWith("--hardening="): o.Hardening = Driver.Hardening.Parse(a["--hardening=".Length..]); break;
+                case "--cc": o.CC = Next(); break;
+                case "--dump-cfg": o.DumpCfg = true; break;
+                case "--dump-il": o.DumpIl = true; break;
+                case "--il-survey": o.IlSurvey = true; break;
+                case var _ when a.StartsWith("--il-survey=", StringComparison.Ordinal):
+                    o.IlSurvey = true;
+                    foreach (var name in a["--il-survey=".Length..].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                        o.IlSurveyAssemblies.Add(name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ? name[..^4] : name);
+                    break;
+                case "--il-survey-shard":
+                {
+                    var shard = Next().Split('/');
+                    if (shard.Length != 2 || !int.TryParse(shard[0], out var index) || !int.TryParse(shard[1], out var count) || count < 1 || index < 0 || index >= count)
+                        throw new ArgumentException($"'{a}' expects <index>/<count> with 0 <= index < count");
+                    o.IlSurveyShard = (index, count);
+                    break;
+                }
+                case "-g" or "--debug": o.Debug = true; o.DebugExplicit = true; break;
+                case "-g0": o.Debug = false; o.DebugExplicit = true; break;
+                case "-W": o.ShowWarnings = true; break;
+                case "-j" or "--jobs":
+                    Parallelism.Threads = int.TryParse(Next(), out var jobs) && jobs > 0 ? jobs : throw new ArgumentException($"'{a}' expects a positive number of threads");
+                    break;
+                case var _ when a.StartsWith("-j", StringComparison.Ordinal) && int.TryParse(a[2..], out var inlineJobs) && inlineJobs > 0:
+                    Parallelism.Threads = inlineJobs;
+                    break;
+                case "-v" or "--verbose": o.Verbose = true; break;
+                case var _ when a.StartsWith('-'): throw new ArgumentException($"unknown option '{a}'");
+                default: o.Inputs.Add(a); break;
+            }
+        }
+
+        // A program built by csc: its main assembly, compiled from IL like a -r assembly.
+        var assemblies = o.Inputs.Where(IsAssemblyInput).ToList();
+        if (assemblies.Count > 0)
+        {
+            if (assemblies.Count > 1 || o.Inputs.Count > 1)
+                throw new ArgumentException("pass either one program assembly (.dll/.exe) or a list of .cs files, not both (other assemblies are -r references)");
+            o.MainAssembly = Path.GetFullPath(assemblies[0]);
+            return o;
+        }
+
+        // Drop-in mode: a .csproj, a directory, or nothing (the project in the current directory).
+        var projects = o.Inputs.Where(i => i.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) || Directory.Exists(i)).ToList();
+        if (projects.Count > 1 || (projects.Count == 1 && o.Inputs.Count > 1))
+            throw new ArgumentException("pass either one project (or directory) or a list of .cs files, not both");
+        if (projects.Count == 1)
+        {
+            var target = projects[0];
+            o.Project = Directory.Exists(target)
+                ? ProjectLoader.FindProject(target) ?? throw new ArgumentException($"no .csproj found in '{target}'")
+                : target;
+            o.Inputs.Clear();
+        }
+        else if (o.Inputs.Count == 0)
+        {
+            o.Project = ProjectLoader.FindProject(Directory.GetCurrentDirectory())
+                ?? throw new ArgumentException("no input files (and no .csproj in the current directory)");
+        }
+        return o;
+    }
+
+    private static bool IsAssemblyInput(string input) =>
+        (input.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) || input.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) && !Directory.Exists(input);
+
+    public string OutputPath
+    {
+        get
+        {
+            var name = DefaultOutputName ?? Path.GetFileNameWithoutExtension(Inputs.Count > 0 ? Inputs[0] : Project ?? "program");
+            var file = Emit == EmitKind.Exe && NativeLib != NativeLibKind.None ? NativeLibFile(name) : name + Extension; // not ChangeExtension: "My.App" must stay "My.App"
+            if (Output is null)
+                // Projects build into <projectdir>/bin/csharpc/<AssemblyName> by default.
+                return Project is not null ? Path.Combine(Path.GetDirectoryName(Path.GetFullPath(Project))!, "bin", "csharpc", file) : file;
+            if (Output.EndsWith('/') || Output.EndsWith(Path.DirectorySeparatorChar) || Directory.Exists(Output))
+                return Path.Combine(Output, file);
+            return Output;
+        }
+    }
+
+    private bool TargetsWindows => Target is { } t ? Csharpc.Llvm.TargetMachine.IsWindowsTriple(t) : OperatingSystem.IsWindows();
+    private bool TargetsDarwin => Target is { } t ? Csharpc.Llvm.TargetMachine.IsDarwinTriple(t) : OperatingSystem.IsMacOS();
+
+    /// <summary>A NativeLib's file name, as NativeAOT's targets choose it: lib&lt;name&gt;.so / .dylib / .a, &lt;name&gt;.dll / .lib on Windows.</summary>
+    private string NativeLibFile(string name) => NativeLib == NativeLibKind.Static
+        ? (TargetsWindows ? name + ".lib" : "lib" + name + ".a")
+        : TargetsWindows ? name + ".dll" : "lib" + name + (TargetsDarwin ? ".dylib" : ".so");
+
+    private string? Extension => Emit switch
+    {
+        EmitKind.Exe when Target is { } t && Csharpc.Llvm.TargetMachine.IsWasmTriple(t) => ".wasm",
+        EmitKind.Exe => (Target is { } t ? Csharpc.Llvm.TargetMachine.IsWindowsTriple(t) : OperatingSystem.IsWindows()) ? ".exe" : null,
+        EmitKind.Obj => ".o",
+        EmitKind.Asm => ".s",
+        EmitKind.LlvmIr => ".ll",
+        EmitKind.LlvmBc => ".bc",
+        _ => null,
+    };
+}

@@ -1,0 +1,29 @@
+# EventSource, EventListener, the counters and the self-describing Write<T> path (ADR 0023, #423; docs/il-first/System.Diagnostics.Tracing.md).
+System.Diagnostics.Tracing.EventSource
+System.Diagnostics.Tracing.EventListener
+System.Diagnostics.Tracing.EventWrittenEventArgs
+System.Diagnostics.Tracing.EventCommandEventArgs
+System.Diagnostics.Tracing.EventSourceCreatedEventArgs
+System.Diagnostics.Tracing.EventSourceOptions
+System.Diagnostics.Tracing.EventSourceException
+System.Diagnostics.Tracing.EventAttribute
+System.Diagnostics.Tracing.EventSourceAttribute
+System.Diagnostics.Tracing.NonEventAttribute
+System.Diagnostics.Tracing.EventDataAttribute
+System.Diagnostics.Tracing.EventFieldAttribute
+System.Diagnostics.Tracing.EventIgnoreAttribute
+System.Diagnostics.Tracing.DiagnosticCounter
+System.Diagnostics.Tracing.PollingCounter
+System.Diagnostics.Tracing.IncrementingPollingCounter
+System.Diagnostics.Tracing.EventCounter
+System.Diagnostics.Tracing.IncrementingEventCounter
+# The default event sources (#455): EventSource.InitializeDefaultEventSources brings them; System.Runtime's AppContextSwitch event is written by
+# AppContext.LogSwitchValues, which is csharpc's (corelib/Resources.cs), so nothing in the slice calls it.
+System.Diagnostics.Tracing.RuntimeEventSource::LogAppContextSwitch
+# TplEventSource and AsyncProfilerEventSource (#455): created on Task's first use as in .NET (corelib/UpstreamTracing.cs, UpstreamTaskEventSources);
+# AsyncProfilerEventSource's OnEventCommand is csharpc's (no async instrumentation points to turn on), so AsyncProfiler stays out of the slice.
+System.Threading.Tasks.TplEventSource
+System.Runtime.CompilerServices.AsyncProfilerEventSource
+# NativeRuntimeEventSource whole (#455, phase 2): its event methods (the generated ones for the runtime's events among them) are its manifest, by which
+# ProcessEvent decodes the events of csharpc's runtime sessions (runtime/events.c); only the reached ones would otherwise be cut into the slice.
+System.Diagnostics.Tracing.NativeRuntimeEventSource

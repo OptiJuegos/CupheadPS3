@@ -1,0 +1,11 @@
+// The non-destructive alpha-masked sprites' first pass: the sprite's alpha squared in every channel.
+void main(
+    float4 v_color : COLOR0,
+    float2 v_uv : TEXCOORD0,
+    float4 v_blend : TEXCOORD1,
+    uniform sampler2D tex : TEXUNIT0,
+    out float4 o_color : COLOR)
+{
+    float a = tex2D(tex, v_uv).a * (v_color * v_blend).a;
+    o_color = float4(a * a, a * a, a * a, a * a);
+}

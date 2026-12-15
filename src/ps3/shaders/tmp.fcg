@@ -1,0 +1,33 @@
+// TextMesh Pro's distance-field text (TMPro/Distance Field, UNDERLAY_ON too), from the game's own pixel
+// program: d, the distance outside the glyph's edge in pixels ((bias - the atlas's alpha) * scale); the face
+// under the outline by saturate(d + outline / 2) * sqrt(min(outline, 1)), both faded out past the edge by
+// 1 - saturate((d - outline / 2 + softness / 2) / (1 + softness)); the underlay (shadow: the atlas at an
+// offset, its own scale and bias) under them outside the outline. Premultiplied.
+float3 rgb24(float v)
+{
+    float r = floor(v * (1.0 / 65536.0));
+    float g = floor((v - r * 65536.0) * (1.0 / 256.0));
+    return float3(r, g, v - r * 65536.0 - g * 256.0) * (1.0 / 255.0);
+}
+
+void main(
+    float4 v_color : COLOR0,
+    float2 v_uv : TEXCOORD0,
+    float4 v_blend : TEXCOORD1,
+    float4 p0 : TEXCOORD2,   // scale, bias, outline width, softness (times the scale)
+    float4 p1 : TEXCOORD3,   // the outline's rgb (r * 65536 + g * 256 + b), its alpha; the underlay's uv offset
+    float4 p2 : TEXCOORD4,   // the underlay's scale, bias, rgb (as the outline's), alpha (0: none)
+    uniform sampler2D tex : TEXUNIT0,
+    out float4 o_color : COLOR)
+{
+    float4 c = v_color * v_blend;
+    float outline = p0.z, soft = p0.w;
+    float d = (p0.y - tex2D(tex, v_uv).a) * p0.x;
+    float ola = p1.y * c.a;
+    float4 col = lerp(float4(c.rgb * c.a, c.a), float4(rgb24(p1.x) * ola, ola),
+                      saturate(d + outline * 0.5) * sqrt(min(outline, 1.0)));
+    col *= 1.0 - saturate((d - outline * 0.5 + soft * 0.5) / (1.0 + soft));
+    float ua = p2.w * c.a;
+    float u = saturate(tex2D(tex, v_uv + p1.zw).a * p2.x - p2.y) * saturate(d - outline * 0.5);
+    o_color = col + float4(rgb24(p2.z) * ua, ua) * (u * (1.0 - col.a));
+}

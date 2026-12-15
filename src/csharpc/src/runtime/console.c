@@ -1,0 +1,129 @@
+// csrt console input, stderr output and environment helpers.
+#define _POSIX_C_SOURCE 200809L
+#include "csrt.h"
+#if defined(CSHARPC_TARGET_PS3)
+#include "csrt_pthread.h"
+#endif
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// One validating UTF-8 decoder for the whole runtime (csrt.c): stdin is untrusted input.
+static csrt_String* utf8_to_string(const char* p, size_t n) { return csrt_string_from_utf8_n(p, n); }
+
+#ifdef _WIN32
+/// getline(3) for the UCRT, which has none.
+static long getline(char** line, size_t* cap, FILE* f) {
+    size_t n = 0;
+    int c;
+    _lock_file(f);
+    while ((c = _getc_nolock(f)) != EOF) {
+        if (n + 2 > *cap) {
+            size_t grown = *cap ? *cap * 2 : 128;
+            char* p = realloc(*line, grown);
+            if (!p) break;
+            *line = p;
+            *cap = grown;
+        }
+        (*line)[n++] = (char)c;
+        if (c == '\n') break;
+    }
+    _unlock_file(f);
+    if (n == 0) return -1;
+    (*line)[n] = 0;
+    return (long)n;
+}
+#elif defined(CSHARPC_TARGET_PS3)
+/// PS3SDK's newlib does not expose POSIX getline; preserve its EOF and newline contract without libc extensions.
+static long csrt_getline(char** line, size_t* cap, FILE* f) {
+    size_t n = 0;
+    int c;
+    while ((c = fgetc(f)) != EOF) {
+        if (n > SIZE_MAX - 2) return -1;
+        if (n + 2 > *cap) {
+            size_t grown = *cap ? *cap : 128;
+            if (grown > SIZE_MAX / 2) grown = SIZE_MAX;
+            else grown *= 2;
+            if (grown < n + 2) grown = n + 2;
+            char* p = realloc(*line, grown);
+            if (!p) return -1;
+            *line = p;
+            *cap = grown;
+        }
+        (*line)[n++] = (char)c;
+        if (c == '\n') break;
+    }
+    if (n == 0) return -1;
+    (*line)[n] = 0;
+    return (long)n;
+}
+#endif
+
+/// Console.ReadLine(): null at end of input; strips "\n" / "\r\n".
+csrt_String* csrt_console_read_line(void) {
+    fflush(stdout);  // interactive prompts written with Console.Write must appear first
+    char* line = NULL;
+    size_t cap = 0;
+#if defined(CSHARPC_TARGET_PS3)
+    long n = csrt_getline(&line, &cap, stdin);
+#else
+    long n = getline(&line, &cap, stdin);
+#endif
+    if (n < 0) { free(line); return NULL; }
+    if (n > 0 && line[n - 1] == '\n') n--;
+    if (n > 0 && line[n - 1] == '\r') n--;
+    csrt_String* s = utf8_to_string(line, (size_t)n);
+    free(line);
+    return s;
+}
+
+/// Console.Read(): next byte or -1 (ASCII input).
+int32_t csrt_console_read(void) {
+    fflush(stdout);
+    int c = getchar();
+    return c == EOF ? -1 : c;
+}
+
+/// Console.In.ReadToEnd()
+csrt_String* csrt_console_read_to_end(void) {
+    size_t cap = 4096, n = 0;
+    char* buf = malloc(cap);
+    size_t got;
+    while ((got = fread(buf + n, 1, cap - n, stdin)) > 0) {
+        n += got;
+        if (n == cap) { cap *= 2; buf = realloc(buf, cap); }
+    }
+    csrt_String* s = utf8_to_string(buf, n);
+    free(buf);
+    return s;
+}
+
+/// Console.Error.Write(string): stdout is flushed first so interleaving matches a terminal. stderr is
+/// unbuffered, so the text is encoded first and written with one call (one write(2), as .NET's
+/// autoflushing Console.Error does), not a write per byte. Lone surrogates become U+FFFD, as on stdout.
+void csrt_console_error_write_string(csrt_String* s) {
+    fflush(stdout);
+    if (!s || s->length == 0 || (size_t)s->length > SIZE_MAX / 3) return;
+    char local[1024];
+    size_t cap = (size_t)s->length * 3;  // a UTF-16 unit is at most 3 UTF-8 bytes (a pair: 4 for 2)
+    char* buf = cap <= sizeof local ? local : malloc(cap);
+    if (!buf) return;
+    size_t n = 0;
+    for (int32_t i = 0; i < s->length; i++) {
+        uint32_t cp = s->chars[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < s->length && s->chars[i + 1] >= 0xDC00 && s->chars[i + 1] <= 0xDFFF)
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (s->chars[++i] - 0xDC00);
+        else if (cp >= 0xD800 && cp <= 0xDFFF)
+            cp = 0xFFFD;
+        if (cp < 0x80) buf[n++] = (char)cp;
+        else if (cp < 0x800) { buf[n++] = (char)(0xC0 | (cp >> 6)); buf[n++] = (char)(0x80 | (cp & 0x3F)); }
+        else if (cp < 0x10000) { buf[n++] = (char)(0xE0 | (cp >> 12)); buf[n++] = (char)(0x80 | ((cp >> 6) & 0x3F)); buf[n++] = (char)(0x80 | (cp & 0x3F)); }
+        else { buf[n++] = (char)(0xF0 | (cp >> 18)); buf[n++] = (char)(0x80 | ((cp >> 12) & 0x3F)); buf[n++] = (char)(0x80 | ((cp >> 6) & 0x3F)); buf[n++] = (char)(0x80 | (cp & 0x3F)); }
+    }
+    fwrite(buf, 1, n, stderr);
+    if (buf != local) free(buf);
+}
+
+void csrt_console_flush(void) { fflush(stdout); }

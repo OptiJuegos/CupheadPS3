@@ -1,0 +1,11 @@
+0 resources.assets_117
+0 sharedassets2.assets_18
+0 sharedassets2.assets_7
+35 bundles_tmpfont_cupheadvogue_bold_merged__sdf_CAB-081ab55023945e52b64dd0e6923a2856_2491165492717614027
+35 bundles_tmpfont_cupheadvogue_extrabold_merged__sdf_CAB-bd3b23783fd25ab60a8e8686b7362551_9163577755226209782
+35 resources.assets_18
+35 sharedassets2.assets_25
+36 sharedassets2.assets_6
+123 sharedassets2.assets_8
+773 bundles_atlas_upselldlc_CAB-940cdb11ee6c9dbdbefe8e99395e8bab_1399265000705890247
+773 sharedassets2.assets_17

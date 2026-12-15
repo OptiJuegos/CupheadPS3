@@ -1,0 +1,22 @@
+// Sprites/KitchenBasementPlayer: the premultiplied texel times _ColorA by _AmountA (p0), or times _ColorB by
+// _AmountB (p1), mixed by the shadow mask's red at the world position; alpha the texel's. The vertex colour
+// carries the mask's uv (u and v from -0.5 to 1.5 in 16 bits, high byte first).
+void main(
+    float4 v_color : COLOR0,
+    float2 v_uv : TEXCOORD0,
+    float4 v_blend : TEXCOORD1,
+    float4 p0 : TEXCOORD2,
+    float4 p1 : TEXCOORD3,
+    float4 p2 : TEXCOORD4,
+    uniform sampler2D tex : TEXUNIT0,
+    uniform sampler2D shadow : TEXUNIT1,   // _MaskTex (hall_end_shadow_mask)
+    out float4 o_color : COLOR)
+{
+    float4 t = tex2D(tex, v_uv);
+    float2 mu = float2(v_color.r * 65280.0 + v_color.g * 255.0, v_color.b * 65280.0 + v_color.a * 255.0) * (2.0 / 65535.0) - 0.5;
+    float k = tex2D(shadow, mu).r;
+    float3 pm = t.rgb * t.a;
+    float3 a = pm + p0.w * (pm * p0.rgb - pm);
+    float3 b = pm + p1.w * (pm * p1.rgb - pm);
+    o_color = float4(a + k * (b - a), t.a);
+}

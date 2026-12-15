@@ -1,0 +1,406 @@
+using System.Collections.Immutable;
+using Microsoft.CodeAnalysis;
+
+namespace Csharpc.CodeGen;
+
+public enum ReflectionRootKind { Metadata, Allocation, Serialized, Members, All, List, Array, Xml, ListXml }
+public sealed record ExplicitReflectionRoot(ITypeSymbol Type, ReflectionRootKind Kind);
+
+/// <summary>
+/// Closed-world MakeGenericType. csharpc compiles generic code per instantiation, so `typeof(G&lt;,&gt;).MakeGenericType(args)` finds
+/// only the instantiations the program created. A framework that builds its helpers that way (System.Text.Json's converters)
+/// gets them from the types the program rooted (FunctionCodeGen.ReflectionRoots.cs: a call to a [RequiresUnreferencedCode] method
+/// names them): every open generic definition the framework's IL passes to MakeGenericType is instantiated over the roots, with the
+/// argument shapes frameworks build them with, as far as the generic constraints allow:
+///  * (T): the root itself;
+///  * (T, its type arguments...) or (array, element): a constructed type and its parts;
+///  * (T, the parameter types of one of its constructors..., object...): a type and what its constructor takes, padded with object;
+///  * (the base classes its parameters are constrained to), with or without roots: a framework helper built over a factory's declared type
+///    (System.Diagnostics.Metrics' `typeof(InstrumentState&lt;&gt;).MakeGenericType(typeof(Aggregator))`, the type argument of a
+///    Func&lt;Aggregator?&gt;), which NativeAOT serves from the definition's shared code for reference types.
+/// The instantiations keep their constructors (Activator.CreateInstance). An argument list of another shape stays the explicit
+/// "not supported by csharpc yet" MakeGenericType reports at run time.
+/// </summary>
+public sealed partial class ModuleCodeGen
+{
+    /// <summary>Types named in a caller-supplied manifest rather than by a constant in IL.</summary>
+    public IReadOnlyList<ExplicitReflectionRoot> ExplicitReflectionRoots { get; init; } = [];
+
+    private void QueueExplicitReflectionRoots()
+    {
+        if (ExplicitReflectionRoots.Count == 0) return;
+        ReflectionTable();
+        TypeNameTable();
+        TypeInfoTable();
+        var xmlSeen = new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
+        foreach (var entry in ExplicitReflectionRoots)
+        {
+            var root = entry.Type;
+            if (entry.Kind == ReflectionRootKind.Array && root is IArrayTypeSymbol { IsSZArray: true } array)
+            {
+                // Keep the actual array table, including element size and boxing identity.
+                // The generic CreateInstance sweep deliberately omits value-type arrays.
+                Guard(array.ElementType, () => { MetadataMethodTable(array.ElementType); ArrayMethodTable(array.ElementType); });
+                continue;
+            }
+            if (root is not INamedTypeSymbol named) throw new InvalidOperationException("Invalid explicit named reflection root");
+            if (entry.Kind is ReflectionRootKind.List or ReflectionRootKind.ListXml)
+            {
+                Guard(named, () => KeepExplicitList(named));
+                if (entry.Kind == ReflectionRootKind.ListXml)
+                    Guard(named, () => KeepExplicitXmlGraph(named, xmlSeen, 0));
+                continue;
+            }
+            Guard(named, () => MetadataMethodTable(named));
+            if (entry.Kind == ReflectionRootKind.Metadata) continue;
+            // A serialized type can be allocated without a constructor by the
+            // engine. Preserve its real layout and the virtual dispatch slots.
+            if (named is { TypeKind: TypeKind.Class, IsAbstract: false, IsStatic: false } &&
+                IsUserType(named) && !TypeSubstitution.IsOpen(named))
+                Guard(named, () => NoteConstructed(GetLayout(named).MethodTable));
+            if (entry.Kind == ReflectionRootKind.Allocation) continue;
+            if (entry.Kind == ReflectionRootKind.Serialized)
+            {
+                // A serializer enumerates declared fields (including private fields) on each
+                // base, then filters them. Preserve those field categories completely, in
+                // metadata order; do not claim a selected subset is a complete GetFields result.
+                // Only the actual constructed type needs constructor metadata.
+                Guard(named, () => MarkDynamicallyAccessed(named, DamConstructors));
+                // The walk ends at System.ValueType or System.Object, which are queried too. A cloner
+                // also asks each level for its public static copy helpers.
+                for (INamedTypeSymbol? type = named; type is not null; type = type.BaseType)
+                {
+                    var current = type;
+                    var levelKinds = IsProgramOrPackageType(current) ? DamFields | DamPublicMethods : DamFields;
+                    Guard(current, () => { MetadataMethodTable(current); MarkDynamicallyAccessed(current, levelKinds); });
+                }
+                continue;
+            }
+            if (entry.Kind == ReflectionRootKind.Xml)
+                Guard(named, () => KeepExplicitXmlGraph(named, xmlSeen, 0));
+            var kinds = entry.Kind is ReflectionRootKind.All or ReflectionRootKind.Xml ? DamWholeType : DamConstructors | DamMethods | DamFields | DamProperties;
+            // Unity message lookups walk declared members up to System.Object.
+            for (INamedTypeSymbol? type = named; type is not null; type = type.BaseType)
+            {
+                var current = type;
+                Guard(current, () =>
+                {
+                    MetadataMethodTable(current);
+                    MarkDynamicallyAccessed(current, kinds);
+                });
+            }
+        }
+    }
+
+    private void KeepExplicitList(INamedTypeSymbol named)
+    {
+        MetadataMethodTable(named);
+        NoteConstructed(GetLayout(named).MethodTable);
+        // Activator.CreateInstance(Type) queries public constructors. Preserve the
+        // real constructor records rather than treating a list as an uninitialized object.
+        MarkDynamicallyAccessed(named, DamPublicConstructors);
+        var ilist = Compilation.GetTypeByMetadataName("System.Collections.IList")
+            ?? throw CompileError.Unsupported("explicit List<T> root without IList", named);
+        var add = ilist.GetMembers("Add").OfType<IMethodSymbol>().Single(m => m.Parameters.Length == 1);
+        InterfaceMethodTable(ilist);
+        NoteInterfaceDispatch(ilist, InterfaceSlotIndex(ilist, add));
+    }
+
+    // XmlSerializer inspects complete public member categories (including empty ones),
+    // default indexers and Add on collections, and both constructor visibilities.
+    // Only follow the exact closed types declared by serializable public fields/properties;
+    // never mark an open generic definition or guess dynamic subtypes of object.
+    private void KeepExplicitXmlGraph(ITypeSymbol type, HashSet<ITypeSymbol> seen, int depth)
+    {
+        if (seen.Contains(type)) return;
+        if (depth > 32 || seen.Count >= 4096)
+            throw CompileError.Unsupported("explicit XML reflection graph exceeds its depth/type budget", type);
+        if (type.IsRefLikeType || TypeSubstitution.IsOpen(type) || type.TypeKind is TypeKind.Error or TypeKind.Pointer or TypeKind.FunctionPointer)
+            throw CompileError.Unsupported("unsupported closed XML reflection type", type);
+        seen.Add(type);
+        if (type is IArrayTypeSymbol array)
+        {
+            if (!array.IsSZArray) throw CompileError.Unsupported("explicit XML reflection requires an SZ array", type);
+            MetadataMethodTable(array.ElementType);
+            ArrayMethodTable(array.ElementType);
+            KeepExplicitXmlGraph(array.ElementType, seen, depth + 1);
+            return;
+        }
+        if (type is not INamedTypeSymbol named || named.IsStatic)
+            throw CompileError.Unsupported("unsupported named XML reflection type", type);
+        MetadataMethodTable(named);
+        // XML's built-in scalar mapping does not enumerate members of primitive types.
+        if (named.SpecialType is SpecialType.System_Object or SpecialType.System_Boolean or SpecialType.System_Byte
+            or SpecialType.System_SByte or SpecialType.System_Char or SpecialType.System_Int16 or SpecialType.System_UInt16
+            or SpecialType.System_Int32 or SpecialType.System_UInt32 or SpecialType.System_Int64 or SpecialType.System_UInt64
+            or SpecialType.System_Single or SpecialType.System_Double or SpecialType.System_Decimal or SpecialType.System_String
+            or SpecialType.System_DateTime) return;
+        if (named.TypeKind == TypeKind.Enum)
+        {
+            MarkDynamicallyAccessed(named, DamPublicFields);
+            return;
+        }
+        if (named.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T)
+        {
+            KeepExplicitXmlGraph(named.TypeArguments[0], seen, depth + 1);
+            return;
+        }
+        const int xmlKinds = DamConstructors | DamPublicMethods | DamPublicFields | DamPublicProperties | DamPublicEvents;
+        var list = Compilation.GetTypeByMetadataName("System.Collections.Generic.List`1");
+        if (list is not null && SymbolEqualityComparer.Default.Equals(named.OriginalDefinition, list))
+        {
+            KeepExplicitList(named);
+            MarkDynamicallyAccessed(named, xmlKinds);
+            KeepExplicitXmlGraph(named.TypeArguments[0], seen, depth + 1);
+            return;
+        }
+        if (!IsProgramOrPackageType(named) || named.TypeKind is not (TypeKind.Class or TypeKind.Struct))
+            throw CompileError.Unsupported("explicit XML reflection graph requires a concrete payload, scalar, List<T> or SZ array", named);
+        if (named.TypeKind == TypeKind.Class && !named.IsAbstract && IsUserType(named))
+            NoteConstructed(GetLayout(named).MethodTable);
+        MarkDynamicallyAccessed(named, xmlKinds);
+        if (named.BaseType is { SpecialType: not (SpecialType.System_Object or SpecialType.System_ValueType) } baseType)
+            KeepExplicitXmlGraph(baseType, seen, depth + 1);
+        var ignore = Compilation.GetTypeByMetadataName("System.Xml.Serialization.XmlIgnoreAttribute");
+        foreach (var member in named.GetMembers())
+        {
+            if (member.IsStatic || member.DeclaredAccessibility != Accessibility.Public ||
+                ignore is not null && member.GetAttributes().Any(a => SymbolEqualityComparer.Default.Equals(a.AttributeClass, ignore))) continue;
+            switch (member)
+            {
+                case IFieldSymbol field when !field.IsConst:
+                    KeepExplicitXmlGraph(field.Type, seen, depth + 1);
+                    break;
+                case IPropertySymbol { IsIndexer: false, GetMethod.DeclaredAccessibility: Accessibility.Public } property:
+                    KeepExplicitXmlGraph(property.Type, seen, depth + 1);
+                    break;
+            }
+        }
+    }
+
+    private readonly HashSet<INamedTypeSymbol> _makeGenericDefinitions = new(SymbolEqualityComparer.Default);
+    private readonly List<INamedTypeSymbol> _makeGenericOrder = [];
+    private readonly HashSet<ITypeSymbol> _reflectionRoots = new(SymbolEqualityComparer.Default);
+    private readonly List<ITypeSymbol> _reflectionRootOrder = [];
+    private readonly HashSet<string> _rootedInstantiations = [];
+    private readonly HashSet<INamedTypeSymbol> _speculativeInstances = new(SymbolEqualityComparer.Default);
+
+    /// <summary>
+    /// A method of a type made for reflection from the roots: the shapes are guesses (a converter for a ReadOnlyMemory&lt;float&gt; the F#
+    /// converter factory would never be asked for), so what cannot be compiled there is a stub that reports itself if it ever runs, not an error.
+    /// </summary>
+    internal bool IsSpeculativeInstance(IMethodSymbol method) => method.ContainingType is { } type && _speculativeInstances.Contains(type);
+    private readonly HashSet<ITypeSymbol> _reflectionKept = new(SymbolEqualityComparer.Default);
+    private readonly List<ITypeSymbol> _programInstantiated = [];
+    private int _rootedRootsScanned, _rootedDefinitionsScanned, _programInstantiatedScanned, _constraintDefinitionsScanned;
+    private bool _objectRooted;
+
+    /// <summary>
+    /// A generic type or array the program's own code creates. Once a rooted graph has `object` in it (a value of any type may be
+    /// stored there), these are roots too: the instantiations the serializer needs for the values the program makes.
+    /// </summary>
+    internal void NoteProgramInstantiation(ITypeSymbol type)
+    {
+        if (type is ITypeParameterSymbol || TypeSubstitution.IsOpen(type) || type is INamedTypeSymbol { IsGenericType: false }) return;
+        if (IsCanonDependent(type))
+        {
+            if (!TryNoteSharedProgramInstantiation(type)) CheckNotCanonical(type, "a program reflection instantiation");
+            return;
+        }
+        // The collections and arrays of the BCL: a value of one of those is what an object-typed member holds. A library's own generic helper types
+        // (what a JSON source generator's code builds) and the program's own generics are not values to serialize.
+        if (type is INamedTypeSymbol named && (IsProgramOrPackageType(named) || CoreLib.TryMap(named) is null)) return;
+        _programInstantiated.Add(type);
+    }
+
+    internal void KeepReflectionType(ITypeSymbol type)
+    {
+        if (IsCanonDependent(type))
+        {
+            if (!TryNoteSharedReflectionRoot(type, frameworkCaller: false)) CheckNotCanonical(type, "a reflection root");
+            return;
+        }
+        if (type is ITypeParameterSymbol || !_reflectionKept.Add(type)) return;
+        NoteReflectionRoot(type);
+        // object: the resolver asks for its (public, parameterless) constructor too, to create the instances of an object-typed value.
+        if (type.SpecialType == SpecialType.System_Object) { MarkDynamicallyAccessed(type, ModuleCodeGen.DamPublicConstructors); return; }
+        if (type is IArrayTypeSymbol array) { KeepReflectionType(array.ElementType); return; }
+        if (type is not INamedTypeSymbol named) return;
+        foreach (var argument in named.TypeArguments) KeepReflectionType(argument);
+        // The members of the program's own types (its sources, its assembly as IL, packages) are kept; a library's types (BCL, the framework's
+        // own) are roots by themselves, not descended into.
+        if (named.SpecialType != SpecialType.None || !IsProgramOrPackageType(named))
+        {
+            // A BCL type of the graph (string, DateTime, List<T>...): the resolver asks it for its constructors. Primitives have
+            // none, and the runtime answers that without a description.
+            if (named.SpecialType is SpecialType.None or SpecialType.System_String or SpecialType.System_Decimal or SpecialType.System_DateTime)
+                MarkDynamicallyAccessed(named, ModuleCodeGen.DamConstructors);
+            // A generic struct or tuple of the BCL (KeyValuePair<,>, ValueTuple<,>, Tuple<,>) is serialized as an object: its properties and fields are read.
+            if (named is { IsGenericType: true, SpecialType: SpecialType.None } && !TypeMapper.IsSpan(named) && !TypeMapper.IsNullable(named)
+                && (named.IsValueType || named.Name == "Tuple") && !IsProgramOrPackageType(named) && named.ContainingNamespace?.ToDisplayString() == "System"
+                || named is { Name: "KeyValuePair", IsGenericType: true })
+                MarkDynamicallyAccessed(named, ModuleCodeGen.DamProperties | ModuleCodeGen.DamFields);
+            return;
+        }
+        MarkDynamicallyAccessed(named, ModuleCodeGen.DamConstructors | ModuleCodeGen.DamMethods | ModuleCodeGen.DamProperties | ModuleCodeGen.DamFields | ModuleCodeGen.DamEvents);
+        if (named.BaseType is { } baseType) KeepReflectionType(baseType);
+        foreach (var attribute in named.GetAttributes()) KeepAttributeTypes(attribute);
+        foreach (var member in named.GetMembers())
+        {
+            if (member.IsStatic) continue;
+            foreach (var attribute in member.GetAttributes()) KeepAttributeTypes(attribute);
+            switch (member)
+            {
+                case IPropertySymbol property: KeepReflectionType(property.Type); break;
+                case IFieldSymbol field: KeepReflectionType(field.Type); break;
+                case IMethodSymbol { MethodKind: MethodKind.Constructor } constructor:
+                    foreach (var parameter in constructor.Parameters) KeepReflectionType(parameter.Type);
+                    break;
+            }
+        }
+    }
+
+    // [JsonConverter(typeof(C))], [JsonDerivedType(typeof(D))]: the Types an attribute names are created or serialized too.
+    private void KeepAttributeTypes(AttributeData attribute)
+    {
+        foreach (var argument in attribute.ConstructorArguments.Concat(attribute.NamedArguments.Select(n => n.Value)))
+            if (argument.Kind == TypedConstantKind.Type && argument.Value is ITypeSymbol named) KeepReflectionType(named);
+    }
+
+
+    /// <summary>A type of the program: its sources, or an IL assembly that is neither the shared framework's nor System.Private.CoreLib.</summary>
+    internal bool IsProgramOrPackageType(INamedTypeSymbol type) =>
+        SymbolEqualityComparer.Default.Equals(type.ContainingAssembly, Compilation.Assembly) && !CoreLib.IsCoreLib(type)
+        || Il.OwnerOf(type.OriginalDefinition) is { IsFramework: false, IsCoreLib: false };
+
+    /// <summary>The type, a type argument of it or an element type is the program's or a package's (not the shared framework's, not CoreLib's).</summary>
+    internal bool MentionsProgramOrPackageType(ITypeSymbol type) => type switch
+    {
+        IArrayTypeSymbol array => MentionsProgramOrPackageType(array.ElementType),
+        INamedTypeSymbol named => IsProgramOrPackageType(named) || named.TypeArguments.Any(MentionsProgramOrPackageType),
+        _ => false,
+    };
+
+    /// <summary>`typeof(G&lt;,&gt;).MakeGenericType(...)` was lowered: G is instantiated over the roots.</summary>
+    internal void NoteMakeGenericDefinition(INamedTypeSymbol definition)
+    {
+        definition = definition.OriginalDefinition;
+        if (!definition.IsGenericType || !_makeGenericDefinitions.Add(definition)) return;
+        if (s_traceDam) Console.Error.WriteLine($"[csharpc] makegeneric {definition}");
+        _makeGenericOrder.Add(definition);
+        _rootedRootsScanned = 0;
+    }
+
+    /// <summary>A type a call to a [RequiresUnreferencedCode] method names (or reaches from one that it names).</summary>
+    internal void NoteReflectionRoot(ITypeSymbol type)
+    {
+        CheckNotCanonical(type, "a reflection root");
+        if (type is ITypeParameterSymbol || TypeSubstitution.IsOpen(type) || type.TypeKind == TypeKind.Error || !_reflectionRoots.Add(type)) return;
+        if (type.SpecialType == SpecialType.System_Object) _objectRooted = true;
+        if (s_traceDam) Console.Error.WriteLine($"[csharpc] root {type}");
+        _reflectionRootOrder.Add(type);
+        _rootedDefinitionsScanned = 0;
+    }
+
+    /// <summary>Instantiates the definitions over the roots found so far; true when a type was created.</summary>
+    private bool CloseReflectionInstantiations()
+    {
+        if (_objectRooted)
+            while (_programInstantiatedScanned < _programInstantiated.Count) KeepReflectionType(_programInstantiated[_programInstantiatedScanned++]);
+        var constrained = false;
+        while (_constraintDefinitionsScanned < _makeGenericOrder.Count)
+            if (ConstraintArguments(_makeGenericOrder[_constraintDefinitionsScanned++]) is { } fromConstraints)
+                constrained |= Instantiate(_makeGenericOrder[_constraintDefinitionsScanned - 1], fromConstraints);
+        if (_makeGenericOrder.Count == 0 || _reflectionRootOrder.Count == 0) return constrained;
+        if (_rootedRootsScanned >= _reflectionRootOrder.Count && _rootedDefinitionsScanned >= _makeGenericOrder.Count) return constrained;
+        var any = constrained;
+        for (var d = 0; d < _makeGenericOrder.Count; d++)
+        {
+            var definition = _makeGenericOrder[d];
+            // Pairs already tried: all roots for a new definition, only the new roots for a known one.
+            for (var r = d < _rootedDefinitionsScanned ? _rootedRootsScanned : 0; r < _reflectionRootOrder.Count; r++)
+                foreach (var arguments in RootedArguments(definition, _reflectionRootOrder[r]))
+                    any |= Instantiate(definition, arguments);
+        }
+        _rootedRootsScanned = _reflectionRootOrder.Count;
+        _rootedDefinitionsScanned = _makeGenericOrder.Count;
+        return any;
+    }
+
+    private bool Instantiate(INamedTypeSymbol definition, ImmutableArray<ITypeSymbol> arguments)
+    {
+        if (arguments.Any(a => a is IPointerTypeSymbol or IFunctionPointerTypeSymbol || a.IsRefLikeType || a.SpecialType == SpecialType.System_Void || TypeSubstitution.IsOpen(a)
+                || ReflectionNestingDepth(a) > 4)) return false;
+        var key = IdentityKey(definition) + "<" + string.Join(",", arguments.Select(IdentityKey)) + ">";
+        if (!_rootedInstantiations.Add(key)) return false;
+        if (!SatisfiesConstraints(definition, arguments)) return false;
+        try
+        {
+            var closed = definition.Construct([.. arguments]);
+            if (s_traceDam) Console.Error.WriteLine($"[csharpc] instantiate {closed}");
+            _speculativeInstances.Add(closed);
+            TypeMethodTable(closed, null!);
+            MarkDynamicallyAccessed(closed, DamConstructors);
+            return true;
+        }
+        catch (CompileError) { return false; } // not representable: MakeGenericType throws NotSupportedException at run time
+    }
+
+    /// <summary>
+    /// The definition instantiated over the classes its type parameters are constrained to (`where TAggregator : Aggregator`), when each
+    /// parameter has one that does not mention a type parameter; null otherwise. A parameter constrained only to an interface or `class`
+    /// has no single type to stand for it.
+    /// </summary>
+    private static ImmutableArray<ITypeSymbol>? ConstraintArguments(INamedTypeSymbol definition)
+    {
+        var arguments = ImmutableArray.CreateBuilder<ITypeSymbol>(definition.Arity);
+        foreach (var parameter in definition.TypeParameters)
+        {
+            if (parameter.HasValueTypeConstraint || parameter.HasUnmanagedTypeConstraint || parameter.AllowsRefLikeType) return null;
+            var baseClass = parameter.ConstraintTypes.FirstOrDefault(c => c.TypeKind == TypeKind.Class);
+            if (baseClass is null || TypeSubstitution.IsOpen(baseClass) || baseClass.IsStatic) return null;
+            arguments.Add(baseClass);
+        }
+        return arguments.MoveToImmutable();
+    }
+
+    /// <summary>The argument lists of <paramref name="definition"/> built from <paramref name="root"/> in the shapes frameworks use.</summary>
+    private IEnumerable<ImmutableArray<ITypeSymbol>> RootedArguments(INamedTypeSymbol definition, ITypeSymbol root)
+    {
+        var arity = definition.Arity;
+        // One argument: the root when it is a type with its own members (the program's, an enum, a constructed generic), or the value
+        // type under a Nullable<T> root. Primitives and strings are never the sole argument of a helper the framework makes up (a converter
+        // for float exists as a class, not as an instantiation of a generic one).
+        if (arity == 1)
+        {
+            if (root is INamedTypeSymbol { SpecialType: SpecialType.None, OriginalDefinition.SpecialType: not SpecialType.System_Nullable_T } plain
+                && (IsProgramOrPackageType(plain) || plain.TypeKind == TypeKind.Enum || plain.IsGenericType))
+                yield return [root];
+            else if (root is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T } nullable)
+                yield return [nullable.TypeArguments[0]];
+            else if (root is IArrayTypeSymbol) yield return [root];
+            // The element of a one-argument generic or an array (Memory<float> -> a converter for float elements).
+            if (root is INamedTypeSymbol { IsGenericType: true, IsValueType: true, TypeArguments.Length: 1 } wrapper && wrapper.OriginalDefinition.SpecialType != SpecialType.System_Nullable_T) yield return [wrapper.TypeArguments[0]];
+        }
+        if (root is INamedTypeSymbol { IsGenericType: true } constructed && arity == 1 + constructed.TypeArguments.Length && arity > 1)
+            yield return [root, .. constructed.TypeArguments];
+        if (root is IArrayTypeSymbol { IsSZArray: true } array && arity == 2) yield return [root, array.ElementType];
+        if (arity < 2 || root is not INamedTypeSymbol { TypeKind: TypeKind.Class or TypeKind.Struct } type || type.IsStatic) yield break;
+        var placeholder = Compilation.GetSpecialType(SpecialType.System_Object);
+        foreach (var constructor in type.InstanceConstructors)
+        {
+            var parameters = constructor.Parameters;
+            if (parameters.Length == 0 || parameters.Length > arity - 1) continue;
+            // A library type is built by its constructor only when it takes its own type arguments in order (a tuple, a KeyValuePair); the
+            // collections' constructors (capacity, comparer, source) are not how a serializer makes them.
+            if (!IsProgramOrPackageType(type) && !(type.IsGenericType && parameters.Length == type.TypeArguments.Length
+                && parameters.Select(parameter => parameter.Type).SequenceEqual(type.TypeArguments, SymbolEqualityComparer.Default)))
+                continue;
+            var arguments = ImmutableArray.CreateBuilder<ITypeSymbol>(arity);
+            arguments.Add(root);
+            foreach (var parameter in parameters) arguments.Add(parameter.Type);
+            while (arguments.Count < arity) arguments.Add(placeholder);
+            yield return arguments.MoveToImmutable();
+        }
+    }
+}

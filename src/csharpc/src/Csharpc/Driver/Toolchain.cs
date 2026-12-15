@@ -1,0 +1,545 @@
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace Csharpc.Driver;
+
+/// <summary>How a hosted output links (docs/04-runtime.md, "Native hosting"): a shared library or not, the export symbols, the exports file.</summary>
+public sealed record NativeLinkOptions(bool Shared, IReadOnlyList<string> Exports, string? ExportsFile);
+
+/// <summary>
+/// Linking. Like rustc and gollvm, csharpc delegates the final link to the system C toolchain
+/// (clang as a linker driver), which knows the platform's crt objects, libc and linker flags.
+/// </summary>
+public sealed class Toolchain(CompilerOptions options, Csharpc.Llvm.TargetMachine target)
+{
+    /// <summary>-fexceptions: C# exceptions unwind through runtime frames (and, with runtime LTO,
+    /// keeps clang from marking csrt functions nounwind, which would delete landing pads).
+    /// -ffp-contract=off: clang's default fuses a*b+c into one FMA wherever the target has it
+    /// (always on AArch64), which rounds differently from .NET's separate multiply and add.</summary>
+    private static readonly string[] BaseRuntimeCFlags = ["-O2", "-std=c11", "-fPIC", "-funwind-tables", "-fexceptions", "-ffp-contract=off"];
+
+    private static readonly string[] PortedCFlags = ["-DNDEBUG"];
+    private static readonly string[] Ps3RuntimeCFlags = ["-O2", "-std=gnu11", "-mlp64", "-mminimal-toc",
+        "-fno-omit-frame-pointer", "-fno-stack-protector", "-funwind-tables", "-fexceptions", "-ffp-contract=off",
+        "-DCSHARPC_TARGET_PS3=1"];
+    private string[] RuntimeCFlags => target.IsPs3
+        ? [.. Ps3RuntimeCFlags, .. CompactReflectionCFlags, .. NurseryRuntimeCFlags, .. EventsRuntimeCFlags, .. ExtraRuntimeCFlags]
+        : target.IsWasm
+        ? [.. WasmRuntimeCFlags, .. Hardening.RuntimeCFlags(options.Hardening, target, lld: false), .. NurseryRuntimeCFlags, .. EventsRuntimeCFlags, .. ExtraRuntimeCFlags]
+        : [.. BaseRuntimeCFlags, .. SysrootFlags, .. (target.IsWindows ? WindowsRuntimeCFlags : []), .. Hardening.RuntimeCFlags(options.Hardening, target, SegmentMarkersLinked), .. SanitizerFlags, .. NurseryRuntimeCFlags, .. EventsRuntimeCFlags, .. SharedLibraryRuntimeCFlags, .. ExtraRuntimeCFlags];
+
+    /// <summary>$CSHARPC_RUNTIME_CFLAGS: extra flags for the runtime, e.g. -DCSRT_ALLOC_PROFILE (gc.c) when profiling.</summary>
+    private static string[] ExtraRuntimeCFlags =>
+        Environment.GetEnvironmentVariable("CSHARPC_RUNTIME_CFLAGS")?.Split(' ', StringSplitOptions.RemoveEmptyEntries) ?? [];
+
+    private string[] CompactReflectionCFlags => target.CompactReflectionRecords ? ["-DCSHARPC_PS3_COMPACT_REFLECTION=1"] : [];
+
+    /// <summary>EventSourceSupport=true: the runtime's events for in-process listeners (runtime/events.c, ADR 0024's addendum).</summary>
+    private string[] EventsRuntimeCFlags => options.RuntimeEvents ? ["-DCSRT_RUNTIME_EVENTS"] : [];
+
+    /// <summary>
+    /// The runtime's page-aligned segment markers (Hardening.AlignsSegments: Linux AArch64 with lld) need csharpc's own lld link and
+    /// its symbol-ordering file. A static archive (NativeLib=Static) is linked by the host's linker instead, where an empty 4 KiB-aligned
+    /// .tdata section breaks the executable's local-exec TLS layout (GNU ld writes the TLS segment with 16-byte alignment while the
+    /// offsets assumed 4 KiB): its runtime is built without them.
+    /// </summary>
+    private bool SegmentMarkersLinked => HasLld && options.NativeLib != NativeLibKind.Static;
+
+    /// <summary>A shared library's runtime: thread-locals that work in a dlopen'ed image (csrt.h, CSRT_TLS_MODEL).</summary>
+    private string[] SharedLibraryRuntimeCFlags => options.NativeLib == NativeLibKind.Shared ? ["-DCSRT_TLS_MODEL=\"global-dynamic\""] : [];
+
+    /// <summary>--gc-nursery / CSHARPC_GC_NURSERY=1: runtime defaults the nursery on (still overridable with CSRT_GC_NURSERY=0).</summary>
+    private string[] NurseryRuntimeCFlags => options.GcNursery ? ["-DCSRT_GC_NURSERY_DEFAULT"]
+        : options.GcConcurrent && !target.IsWasm ? ["-DCSRT_GC_CONCURRENT"] : [];
+
+    /// <summary>
+    /// Windows: the UCRT's own printf family. _GNU_SOURCE/_POSIX_C_SOURCE would otherwise select
+    /// MinGW's C99 replacement (__mingw_vfprintf: ~20 KB of pformat and gdtoa in every executable);
+    /// the runtime only formats strings and integers, which the UCRT does the same way.
+    /// </summary>
+    private static readonly string[] WindowsRuntimeCFlags = ["-D__USE_MINGW_ANSI_STDIO=0"];
+
+    /// <summary>wasm32: nothing unwinds (ExceptionLowering), executables are static (no -fPIC).</summary>
+    private static readonly string[] WasmRuntimeCFlags = ["-O2", "-std=c11", "-ffp-contract=off"];
+
+    /// <summary>
+    /// The WASI SDK (clang, wasm-ld, wasi-libc, compiler-rt): $WASI_SDK_PATH, else /opt/wasi-sdk. Its
+    /// clang must be LLVM 18, like csharpc's (wasi-sdk 22-24), because the runtime's bitcode is linked
+    /// into the program.
+    /// </summary>
+    private static string WasiSdk => Environment.GetEnvironmentVariable("WASI_SDK_PATH") is { Length: > 0 } sdk ? sdk : "/opt/wasi-sdk";
+
+    /// <summary>The C compiler and linker driver: --cc / $CSHARPC_CC, else clang (the WASI SDK's for wasm32).</summary>
+    private string CC => target.IsPs3 ? Csharpc.Llvm.Ppc64Ps3Abi.SdkTool("gcc")
+        : options.CC != "clang" || Environment.GetEnvironmentVariable("CSHARPC_CC") is not null ? options.CC
+        : target.IsWasm ? Path.Combine(WasiSdk, "bin", OperatingSystem.IsWindows() ? "clang.exe" : "clang")
+        : SiblingClang() ?? options.CC;
+
+    /// <summary>
+    /// The clang of the LLVM install csharpc loaded libLLVM from (Homebrew's llvm@18/bin, /usr/lib/llvm-18/bin):
+    /// the runtime's bitcode is read by that libLLVM, so a clang of the same install is the one that always
+    /// matches, where the clang on PATH (Apple clang, a newer LLVM) may write bitcode it can't read.
+    /// </summary>
+    private static string? SiblingClang()
+    {
+        if (Csharpc.Llvm.Native.LoadedLibraryPath is not { } library || !Path.IsPathRooted(library)) return null;
+        var bin = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(library))!, "..", "bin");
+        var clang = Path.GetFullPath(Path.Combine(bin, OperatingSystem.IsWindows() ? "clang.exe" : "clang"));
+        return File.Exists(clang) ? clang : null;
+    }
+
+    /// <summary>macOS: headers and libSystem stubs come from the SDK (clang also honours $SDKROOT).</summary>
+    private string[] SysrootFlags => target.IsDarwin && MacSdk is { } sdk ? ["-isysroot", sdk] : [];
+
+    private static string? s_macSdk;
+
+    /// <summary>$SDKROOT, else `xcrun --sdk macosx --show-sdk-path` (macOS hosts with the Command Line Tools).</summary>
+    private string? MacSdk => s_macSdk ??= Environment.GetEnvironmentVariable("SDKROOT") is { Length: > 0 } root ? root
+        : OperatingSystem.IsMacOS() ? Capture("xcrun", ["--sdk", "macosx", "--show-sdk-path"]).Trim()
+        : throw new InvalidOperationException($"targeting '{target.Triple}' needs the macOS SDK: set SDKROOT to its path");
+
+    /// <summary>--sanitize: instrument the runtime (generated code is bounds/null-checked by construction).</summary>
+    private string[] SanitizerFlags => options.Sanitize is { } list
+        ? [$"-fsanitize={list}", "-fno-omit-frame-pointer", "-g", "-fno-sanitize-recover=undefined"]
+        : [];
+
+    private static string RuntimeDir => Path.Combine(AppContext.BaseDirectory, "runtime");
+
+    /// <summary>Compiles every src/runtime/*.c once per (sources, target, cc) and caches the objects.</summary>
+    public string[] RuntimeObjects(string triple) => CompileRuntime(triple, bitcode: false);
+
+    /// <summary>
+    /// The runtime as LLVM bitcode, for whole-program LTO: linked into the program module before
+    /// optimization so allocation and other hot helpers inline into user code (see RuntimeLto).
+    /// </summary>
+    public string[] RuntimeBitcode(string triple)
+    {
+        // The per-file bitcode is merged once into a single cached module, so each compile parses
+        // and links one file instead of ~20 (link-runtime time roughly halves).
+        var parts = CompileRuntime(triple, bitcode: true);
+        var merged = Path.Combine(Path.GetDirectoryName(parts[0])!, "runtime-merged-" + Path.GetFileNameWithoutExtension(parts[0]).Split('-')[^1] + ".bc");
+        if (!File.Exists(merged))
+        {
+            var tmp = merged + "." + Environment.ProcessId + ".tmp";
+            RuntimeLto.Merge(parts, tmp);
+            PublishCached(tmp, merged);
+        }
+        return [merged];
+    }
+
+    private string[] CompileRuntime(string triple, bool bitcode)
+    {
+        if (target.IsPs3 && bitcode) throw new InvalidOperationException("PS3 runtime must be compiled with SDK GCC, not LLVM bitcode");
+        if (!Directory.Exists(RuntimeDir)) throw new FileNotFoundException($"csharpc runtime not found at '{RuntimeDir}'");
+        // Subdirectories hold ported native code (globalization/: .NET's System.Globalization.Native).
+        var files = Directory.GetFiles(RuntimeDir, "*", SearchOption.AllDirectories).Where(f => f.EndsWith(".c") || f.EndsWith(".h")).Order(StringComparer.Ordinal).ToArray();
+        // Key the cache on everything that affects the output, including the flags below.
+        var hashInput = string.Concat(files.Select(File.ReadAllText)) + triple + CC + string.Join(' ', RuntimeCFlags) + string.Join(' ', PortedCFlags) + (bitcode ? "bc" : "o");
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(hashInput)))[..16].ToLowerInvariant();
+        var cacheDir = CacheDir;
+
+        List<string> outputs = [];
+        List<(string Source, string Output)> missing = [];
+        // WASI has no dynamic loading, so no ICU: programs run in invariant globalization mode there and the
+        // ICU shim isn't built (the corelib's Interop.Globalization has stubs for it).
+        foreach (var source in files.Where(f => f.EndsWith(".c")
+                     && Path.GetFileName(Path.GetDirectoryName(f)) != WindowsShimsDirectory
+                     && !(target.IsWasm && Path.GetFileName(Path.GetDirectoryName(f)) == "globalization")))
+        {
+            var output = Path.Combine(cacheDir, $"{Path.GetFileNameWithoutExtension(source)}-{hash}{(bitcode ? ".bc" : ".o")}");
+            outputs.Add(output);
+            if (!File.Exists(output)) missing.Add((source, output));
+        }
+        // A cache miss (first compile, or the runtime changed) compiles every file: one clang per thread.
+        try { Parallel.ForEach(missing, Parallelism.Options, file => CompileRuntimeFile(file.Source, file.Output, bitcode, triple)); }
+        catch (AggregateException e) { throw e.InnerExceptions[0]; }
+        return [.. outputs];
+    }
+
+    /// <summary>src/runtime/windows-shims: code that only goes into a program that links .NET's Windows shims.</summary>
+    private const string WindowsShimsDirectory = "windows-shims";
+
+    /// <summary>
+    /// The object with the MSVC runtime symbols .NET's Windows shim archives reference (msvc_compat.c), compiled
+    /// once per (source, target, cc) and cached like the runtime. Separate from the runtime so that a program
+    /// that links no shim doesn't carry it.
+    /// </summary>
+    private string WindowsShimSupport(string triple)
+    {
+        var source = Path.Combine(RuntimeDir, WindowsShimsDirectory, "msvc_compat.c");
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(File.ReadAllText(source) + triple + CC)))[..16].ToLowerInvariant();
+        var output = Path.Combine(CacheDir, $"msvc_compat-{hash}.o");
+        if (File.Exists(output)) return output;
+        var tmp = output + "." + Environment.ProcessId + "." + Environment.CurrentManagedThreadId + ".tmp";
+        Run(CC, ["-c", "-O2", "-ffreestanding", "-fno-stack-protector", $"--target={triple}", source, "-o", tmp]);
+        PublishCached(tmp, output);
+        return output;
+    }
+
+    private void CompileRuntimeFile(string source, string output, bool bitcode, string triple)
+    {
+        var tmp = output + "." + Environment.ProcessId + "." + Environment.CurrentManagedThreadId + ".tmp";
+        string[] mode = bitcode ? ["-emit-llvm", "-c"] : ["-c"];
+        // Ported .NET native code is built as .NET ships it: release, asserts off (they flag conditions
+        // the code then handles, such as ICU failing to open a string search).
+        string[] ported = Path.GetDirectoryName(source) != RuntimeDir.TrimEnd(Path.DirectorySeparatorChar) ? PortedCFlags : [];
+        try
+        {
+            Run(CC, [.. mode, .. RuntimeCFlags, .. ported, .. target.IsPs3 ? Array.Empty<string>() : new[] { $"--target={triple}" }, source, "-o", tmp]);
+            PublishCached(tmp, output);
+        }
+        finally { File.Delete(tmp); }
+    }
+
+    /// <summary>
+    /// Moves a freshly compiled cache entry into place. Concurrent compilations (parallel test samples) may build the same
+    /// entry at once; on Windows the move then fails while another process has the destination open for linking. The name
+    /// is a hash of everything that affects the content, so an entry another process already wrote is the same: keep it.
+    /// </summary>
+    private static void PublishCached(string tmp, string output)
+    {
+        try { File.Move(tmp, output, overwrite: true); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException && File.Exists(output))
+        {
+            try { File.Delete(tmp); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    /// <summary>~/.cache/csharpc (or $XDG_CACHE_HOME/csharpc): the runtime objects and the corelib assembly.</summary>
+    internal static string CacheDirectory => CacheDir;
+
+    private static string CacheDir
+    {
+        get
+        {
+            var dir = Path.Combine(
+                Environment.GetEnvironmentVariable("XDG_CACHE_HOME") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".cache"),
+                "csharpc");
+            Directory.CreateDirectory(dir);
+            return dir;
+        }
+    }
+
+    /// <summary>lld's --symbol-ordering-file for 4 KiB-granular separate code (Hardening.AlignsSegments), else null.</summary>
+    private string? SegmentOrderFile()
+    {
+        if (!Hardening.AlignsSegments(options.Hardening, target, HasLld)) return null;
+        var path = Path.Combine(CacheDir, "segment-order.txt");
+        if (!File.Exists(path) || File.ReadAllText(path) != Hardening.SegmentOrder)
+        {
+            var tmp = path + "." + Environment.ProcessId + ".tmp";
+            File.WriteAllText(tmp, Hardening.SegmentOrder);
+            File.Move(tmp, path, overwrite: true);
+        }
+        return path;
+    }
+
+    /// <summary>
+    /// The exports file as ILC writes it (--exportsfile): an ELF version script, an Apple exported-symbols list or a Windows
+    /// .def, listing <paramref name="symbols"/> (docs/04-runtime.md, "Native hosting").
+    /// </summary>
+    public void WriteExportsFile(string path, IEnumerable<string> symbols)
+    {
+        var text = new StringBuilder();
+        if (target.IsDarwin) foreach (var name in symbols) text.Append('_').Append(name).Append('\n');
+        else if (target.IsWindows)
+        {
+            text.Append("EXPORTS\n");
+            foreach (var name in symbols) text.Append("   ").Append(name).Append('\n');
+        }
+        else
+        {
+            text.Append("V1.0 {\n");
+            var list = symbols.ToList();
+            if (list.Count > 0)
+            {
+                text.Append("    global:\n");
+                foreach (var name in list) text.Append("        ").Append(name).Append(";\n");
+            }
+            text.Append("    local: *;\n};\n");
+        }
+        if (Path.GetDirectoryName(Path.GetFullPath(path)) is { } directory) Directory.CreateDirectory(directory);
+        File.WriteAllText(path, text.ToString());
+    }
+
+    /// <summary>
+    /// NativeLib=Static: an archive of the program's objects and, unless they are linked into the module, the runtime's
+    /// (NativeAOT's archive holds only its own object and leaves the runtime libraries to the host's link line; csharpc's
+    /// is complete but for the system libraries: libm, pthreads, libdl).
+    /// </summary>
+    public void Archive(string triple, IReadOnlyList<string> programObjects, string output, bool runtimeLinkedIn, IReadOnlyList<string> otherInputs)
+    {
+        if (target.IsPs3)
+        {
+            var runtimeObjects = runtimeLinkedIn ? throw new InvalidOperationException("PS3 runtime LTO is unsupported") : RuntimeObjects(triple);
+            WithPs3Setjmp(output, (directory, setjmp) =>
+            {
+                var archive = Path.Combine(directory, "program.a");
+                Csharpc.Llvm.Ppc64Ps3Abi.Run(Csharpc.Llvm.Ppc64Ps3Abi.SdkTool("ar"), ["rcs", archive, .. programObjects.Select(Path.GetFullPath), .. runtimeObjects, setjmp]);
+                File.Move(archive, Path.GetFullPath(output), overwrite: true);
+            });
+            if (otherInputs.Count > 0)
+                Console.Error.WriteLine($"csharpc: note: the host's PS3 link must also include: {string.Join(' ', otherInputs)}");
+            return;
+        }
+        if (File.Exists(output)) File.Delete(output); // `ar r` would add to an old archive
+        string[] runtime = runtimeLinkedIn ? [] : RuntimeObjects(triple);
+        var ar = Path.GetDirectoryName(CC) is { Length: > 0 } dir && File.Exists(Path.Combine(dir, "llvm-ar")) ? Path.Combine(dir, "llvm-ar") : "ar";
+        Run(ar, ["rcs", output, .. programObjects, .. runtime]);
+        if (otherInputs.Count > 0)
+            Console.Error.WriteLine($"csharpc: note: the host's link must also include: {string.Join(' ', otherInputs)}");
+    }
+
+    /// <param name="programObjects">The program's objects (several when code generation ran in parallel).</param>
+    /// <param name="runtimeLinkedIn">The runtime was already linked into the program as bitcode (LTO).</param>
+    /// <param name="weakImports">Undefined extern_weak symbols (P/Invoke targets that may be missing).</param>
+    /// <param name="archives">Static libraries after the runtime: .NET's native shims (NativeAotPack).</param>
+    /// <param name="nativeInputs">The program's own link inputs after those (NativeAOT's NativeLibrary, NativeSystemLibrary and LinkerArg items).</param>
+    /// <param name="hosting">A shared library, or an executable with exports (docs/04-runtime.md, "Native hosting").</param>
+    public void Link(string triple, IReadOnlyList<string> programObjects, string output, bool runtimeLinkedIn = false, IReadOnlyList<string>? weakImports = null,
+        IReadOnlyList<string>? archives = null, IReadOnlyList<string>? nativeInputs = null, NativeLinkOptions? hosting = null)
+    {
+        if (target.IsPs3)
+        {
+            if (runtimeLinkedIn || hosting is not null)
+                throw new InvalidOperationException("PS3 final linking requires native SDK runtime objects and a non-hosted executable");
+            var runtimeObjects = RuntimeObjects(triple);
+            WithPs3Setjmp(output, (directory, setjmp) =>
+            {
+                var raw = Path.Combine(directory, "raw.elf");
+                var guest = Path.Combine(directory, "guest.elf");
+                Run(CC, ["-mlp64", "-mminimal-toc", "-Wl,--no-multi-toc", .. programObjects, .. runtimeObjects,
+                    setjmp, .. archives ?? [], .. nativeInputs ?? [], "-lpthread", "-llv2_stub", "-lm", "-o", raw]);
+                var undefined = Csharpc.Llvm.Ppc64Ps3Abi.Run(Csharpc.Llvm.Ppc64Ps3Abi.SdkTool("nm"), ["-u", raw]);
+                if (!string.IsNullOrWhiteSpace(undefined))
+                    throw new InvalidOperationException($"PS3 final link contains undefined symbols:\n{undefined}");
+                if (options.Strip ?? !options.Debug)
+                    Csharpc.Llvm.Ppc64Ps3Abi.Run(Csharpc.Llvm.Ppc64Ps3Abi.SdkTool("strip"), [raw, "-o", guest]);
+                else File.Copy(raw, guest);
+                Csharpc.Llvm.Ppc64Ps3Abi.Run(Csharpc.Llvm.Ppc64Ps3Abi.SdkTool("sprxlinker", ppu: false), [guest]);
+                Csharpc.Llvm.Ppc64Ps3Abi.RestoreImportToc(guest, directory);
+                Csharpc.Llvm.Ppc64Ps3Abi.Run(Csharpc.Llvm.Ppc64Ps3Abi.SdkTool("abi-verify", ppu: false), ["check", guest]);
+                File.Move(guest, Path.GetFullPath(output), overwrite: true);
+            });
+            return;
+        }
+        string[] runtime = [.. runtimeLinkedIn ? [] : RuntimeObjects(triple), .. archives ?? [], .. nativeInputs ?? []];
+        string[] sanitize = options.Sanitize is { } list ? [$"-fsanitize={list}"] : [];
+        // MinGW's linker writes exactly the name it is given; gcc and .NET name executables *.exe.
+        // Exports stay through --gc-sections / -dead_strip, also in an executable and with hidden visibility (as roots: -u);
+        // a shared library, and an executable with an exports file, export what that file lists (NativeAOT's link).
+        string[] exports = [.. (hosting?.Exports ?? []).Select(name => target.IsDarwin ? "-Wl,-u,_" + name : "-Wl,--undefined=" + name)];
+        string[] exportsFile = hosting?.ExportsFile is not { } file ? []
+            : target.IsDarwin ? ["-Wl,-exported_symbols_list," + file]
+            : target.IsWindows ? [file]
+            : ["-Wl,--version-script=" + file, .. hosting.Shared ? Array.Empty<string>() : ["-Wl,--export-dynamic"]];
+        string[] shared = hosting?.Shared != true ? [] : target.IsDarwin ? ["-dynamiclib"] : ["-shared"];
+        if (target.IsWindows && Path.GetExtension(output).Length == 0 && hosting?.Shared != true) output += ".exe";
+        if (target.IsDarwin)
+        {
+            // Apple's linker rejects undefined symbols even when weak; -U lets each bind to null at
+            // run time (EntryPointNotFoundException at the call, as on Linux).
+            var weak = (weakImports ?? []).SelectMany(name => new[] { "-Wl,-U,_" + name });
+            Run(CC, [$"--target={triple}", .. SysrootFlags, .. shared, .. programObjects, .. runtime, .. DarwinLinkFlags(), .. AppleShimLinkFlags(archives), .. weak, .. exports, .. exportsFile, .. sanitize, "-o", output]);
+            // DWARF stays in the object files on macOS (the executable only records where): collect it
+            // into output.dSYM before the temporary program object is deleted.
+            if (options.Debug) Run(Environment.GetEnvironmentVariable("CSHARPC_DSYMUTIL") ?? "dsymutil", [output]);
+            return;
+        }
+        if (target.IsWasm)
+        {
+            if (Path.GetExtension(output).Length == 0) output += ".wasm";
+            Run(CC, [$"--target={triple}", .. programObjects, .. runtime, .. WasmLinkFlags(), "-o", output]);
+            return;
+        }
+        if (target.IsWindows)
+        {
+            // .NET's shims are MSVC libraries: they name vcruntime symbols msvc_compat.c defines, and their
+            // /DEFAULTLIB directives (LIBCMT, OLDNAMES, uuid) make MinGW's lld look for libraries that
+            // don't exist there; the UCRT and kernel32 the shims also call are linked anyway.
+            string[] shimSupport = archives is { Count: > 0 }
+                ? [WindowsShimSupport(triple), "-Wl,--Xlink=-nodefaultlib:LIBCMT", "-Wl,--Xlink=-nodefaultlib:OLDNAMES", "-Wl,--Xlink=-nodefaultlib:uuid"]
+                : [];
+            Run(CC, [$"--target={triple}", .. shared, .. programObjects, .. runtime, .. shimSupport, .. WindowsLinkFlags(), .. Hardening.WindowsLinkFlags(options.Hardening), .. exports, .. exportsFile, .. sanitize, "-o", output]);
+            return;
+        }
+        Run(CC, [$"--target={triple}", .. shared, .. programObjects, .. runtime, "-lm", "-pthread", .. LinkFlags(), .. Hardening.LinkFlags(options.Hardening, SegmentOrderFile()), .. exports, .. exportsFile, .. sanitize, "-o", output]);
+    }
+
+    /// <summary>Extract and convert the exact audited LP64 SDK setjmp member without changing libc.a.
+    /// A private staging directory also prevents publication of a failed final ABI check.</summary>
+    private static void WithPs3Setjmp(string output, Action<string, string> action)
+    {
+        var directory = Path.GetFullPath(output) + ".ps3-" + Guid.NewGuid().ToString("N");
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var libc = Path.Combine(Csharpc.Llvm.Ppc64Ps3Abi.SdkRoot, "ppu/powerpc64-ps3-elf/lib/lp64/libc.a");
+            Csharpc.Llvm.Ppc64Ps3Abi.Run(Csharpc.Llvm.Ppc64Ps3Abi.SdkTool("ar"), ["x", libc, "a-setjmp.o"], directory);
+            var compact = Path.Combine(directory, "setjmp-compact.o");
+            Csharpc.Llvm.Ppc64Ps3Abi.Rewrite(Path.Combine(directory, "a-setjmp.o"), compact, directory, sdkSetjmp: true);
+            action(directory, compact);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    /// <summary>
+    /// wasm-ld through the WASI SDK's clang (crt1-command.o, wasi-libc, compiler-rt builtins). The stack
+    /// (8 MiB, the default main-thread stack of .NET on Linux) comes first in linear memory, so an
+    /// overflow traps at address 0 instead of overwriting static data; the GC scans it (gc.c).
+    /// </summary>
+    private IEnumerable<string> WasmLinkFlags()
+    {
+        yield return "-Wl,--gc-sections";
+        yield return "-Wl,--stack-first";
+        yield return "-Wl,-z,stack-size=8388608";
+        if (options.Strip ?? !options.Debug) yield return "-Wl,--strip-all";
+    }
+
+    /// <summary>
+    /// PE/COFF counterparts of <see cref="LinkFlags"/>, for the MinGW-w64 toolchain (LLVM-MinGW: clang,
+    /// lld, compiler-rt, libunwind, the UCRT). Everything but system DLLs is linked statically
+    /// (-static: libunwind), so the executable runs without LLVM-MinGW's DLLs; the UCRT ships with
+    /// Windows 10 and later. The runtime and libraries are named explicitly so a plain clang (not
+    /// LLVM-MinGW's target wrapper) links the same way. No -pthread: the runtime implements the
+    /// pthread subset it uses over Win32 (src/runtime/csrt_pthread.h), so winpthreads (~40 KB) is
+    /// not linked, and a new use of a pthread function fails to link instead of pulling it back in.
+    /// </summary>
+    private IEnumerable<string> WindowsLinkFlags()
+    {
+        yield return "-fuse-ld=lld";
+        yield return "-rtlib=compiler-rt";
+        yield return "-unwindlib=libunwind";
+        yield return "-static";
+        yield return "-Wl,--gc-sections";
+        yield return "-Wl,--icf=safe";
+        // CoTaskMemAlloc/CoTaskMemFree: P/Invoke string returns and Marshal.*CoTaskMem*, as in .NET.
+        yield return "-lole32";
+        yield return "-lws2_32";  // System.Net.Sockets over Winsock
+        yield return "-lntdll";   // RtlNtStatusToDosError: an I/O completion's NTSTATUS as the Win32 error (runtime/iocp.c)
+        yield return "-lbcrypt";  // CNG, for the corelib's and CoreLib's direct imports (referenced imports only, so programs without them carry nothing)
+        if (options.Strip ?? !options.Debug) yield return "-s";
+    }
+
+    /// <summary>
+    /// Mach-O counterparts of <see cref="LinkFlags"/>: dead-stripping instead of section GC and local-
+    /// and debug-symbol stripping (ld64 has no full -s). Apple's ld by default; CSHARPC_LD=lld selects
+    /// ld64.lld (e.g. to cross-link from Linux). Hardening needs no linker flags: Mach-O executables are
+    /// always PIE with a non-executable stack, and __DATA_CONST is read-only after binding.
+    /// </summary>
+    private IEnumerable<string> DarwinLinkFlags()
+    {
+        if (Environment.GetEnvironmentVariable("CSHARPC_LD") == "lld") yield return "-fuse-ld=lld";
+        yield return "-Wl,-dead_strip";
+        if (options.Strip ?? !options.Debug) yield return "-Wl,-S,-x";
+    }
+
+    /// <summary>
+    /// What the NativeAOT pack's Apple crypto shim (libSystem.Security.Cryptography.Native.Apple.a, macOS native TLS mode) needs at
+    /// link time besides the archive: it holds Swift (CryptoKit) and Objective-C (Network.framework) objects, so the Swift runtime
+    /// the OS ships in /usr/lib/swift (the SDK has only its stubs, under usr/lib/swift) and the system frameworks it calls. The
+    /// objects carry autolink entries for most of them; the explicit flags keep the link working for lld and for a plain clang.
+    /// libSystem.Net.Security.Native.a (GSS-API: Negotiate) adds GSS.framework.
+    /// </summary>
+    private IEnumerable<string> AppleShimLinkFlags(IReadOnlyList<string>? archives)
+    {
+        if (archives is null) yield break;
+        if (archives.Any(a => Path.GetFileName(a).StartsWith("libSystem.Security.Cryptography.Native.Apple", StringComparison.Ordinal)))
+        {
+            if (MacSdk is { } sdk) yield return $"-L{sdk}/usr/lib/swift";
+            yield return "-L/usr/lib/swift";
+            yield return "-Wl,-rpath,/usr/lib/swift";
+            yield return "-lobjc";
+            yield return "-lswiftCore";
+            yield return "-lswiftFoundation";
+            foreach (var framework in new[] { "Security", "CoreFoundation", "Foundation", "CryptoKit", "Network" })
+            {
+                yield return "-framework";
+                yield return framework;
+            }
+        }
+        if (archives.Any(a => Path.GetFileName(a).StartsWith("libSystem.Net.Security.Native", StringComparison.Ordinal)))
+        {
+            yield return "-framework";
+            yield return "GSS";
+        }
+    }
+
+    /// <summary>
+    /// Size-oriented link flags (see benchmarks/RESULTS.md, "Size and startup"): lld when available
+    /// (it doesn't pad segments to page boundaries in the file), section GC, safe identical-code folding
+    /// (`safe` keeps functions whose address is taken distinct, which delegate equality relies on),
+    /// packed RELR relocations for PIE when the host glibc understands them, and stripping.
+    /// </summary>
+    private IEnumerable<string> LinkFlags()
+    {
+        var lld = HasLld;
+        if (lld) yield return "-fuse-ld=lld";
+        yield return "-Wl,--gc-sections";
+        if (lld) yield return "-Wl,--icf=safe";
+        if (options.Static) yield return StaticFlag;
+        else if (lld && options.Target is null && HostGlibcAtLeast(2, 36)) yield return "-Wl,-z,pack-relative-relocs";
+        if (options.Strip ?? !options.Debug) yield return "-s";
+    }
+
+    private static bool? s_hasLld;
+
+    private bool HasLld => s_hasLld ??= Environment.GetEnvironmentVariable("CSHARPC_LD") switch
+    {
+        "lld" => true,
+        { Length: > 0 } => false,
+        _ => (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator)
+            .Any(dir => dir.Length > 0 && File.Exists(Path.Combine(dir, "ld.lld"))),
+    };
+
+    /// <summary>static-pie keeps ASLR for static executables (glibc supports it via rcrt1.o).</summary>
+    private const string StaticFlag = "-static-pie";
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "gnu_get_libc_version")]
+    private static extern nint GnuGetLibcVersion();
+
+    private static bool HostGlibcAtLeast(int major, int minor)
+    {
+        try
+        {
+            if (!OperatingSystem.IsLinux()) return false;
+            var text = System.Runtime.InteropServices.Marshal.PtrToStringUTF8(GnuGetLibcVersion()) ?? "";
+            return Version.TryParse(text, out var v) && (v.Major > major || (v.Major == major && v.Minor >= minor));
+        }
+        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException) { return false; } // musl etc.
+    }
+
+    private string Capture(string tool, string[] args)
+    {
+        var psi = new ProcessStartInfo(tool) { RedirectStandardError = true, RedirectStandardOutput = true };
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        try
+        {
+            using var process = Process.Start(psi)!;
+            var stdout = process.StandardOutput.ReadToEnd();
+            process.WaitForExit();
+            if (process.ExitCode == 0) return stdout;
+        }
+        catch (System.ComponentModel.Win32Exception) { }
+        throw new InvalidOperationException($"could not find the macOS SDK ('{tool} {string.Join(' ', args)}' failed); install the Xcode Command Line Tools or set SDKROOT");
+    }
+
+    private void Run(string tool, string[] args)
+    {
+        if (options.Verbose) Console.Error.WriteLine($"  $ {tool} {string.Join(' ', args)}");
+        var psi = new ProcessStartInfo(tool) { RedirectStandardError = true, RedirectStandardOutput = true };
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        Process process;
+        try { process = Process.Start(psi)!; }
+        catch (System.ComponentModel.Win32Exception e)
+        {
+            throw new InvalidOperationException($"could not run '{tool}' ({e.Message}); install clang or pass --cc", e);
+        }
+        var stderr = process.StandardError.ReadToEndAsync();
+        var stdout = process.StandardOutput.ReadToEnd();
+        process.WaitForExit();
+        if (process.ExitCode != 0)
+            throw new InvalidOperationException($"'{tool}' failed with exit code {process.ExitCode}:\n{stdout}{stderr.Result}");
+    }
+}

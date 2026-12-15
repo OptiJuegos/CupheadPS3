@@ -1,0 +1,103 @@
+# Levels whose sprite pages are drawn smaller, for levels whose art doesn't fit the console's memory at full size.
+# tools/scale_pages.py makes the smaller pages (from this file when run without --atlas); tools/stage_console.py packs
+# them and writes GameData/artscale.txt (console/ch360_imports.c, art_scale, reads it).
+#
+# "<atlas name> <percent>": shipped smaller. The pack holds that atlas's pages only at that size, under the full
+# pages' names; its full pages aren't staged (the console can't draw them full size without staging again). A name
+# covers every atlas it begins ("dragonlevel": dragonlevel_bg, dragonlevel_nobg, dragonlevel_rain).
+# "try <atlas name> <percents>": copies at those sizes packed beside the full pages, drawn only when an artscale.txt
+# next to default.xex names them ("<atlas name> <percent>", one a line); full size otherwise.
+# The log's "artscale:" lines say what was used.
+#
+# Sizes chosen from the art each phase draws within any 2 s (tools/level_textures.py --phases, median / 90% MB; the
+# levels that play smoothly draw 50-80, the console has ~195 MB of room) for the levels the user found slow on the
+# console (the forty-fourth and forty-fifth runs). Soft layers (smoke, spotlights) at half size: they lose little.
+#
+# Glumstone: its first phase 149 / 182 at full size; at 75%, 73-83% of frames at 60 (the forty-fourth run), but its
+# first phase still 20-41% in the forty-fifth: 90 / 109 at 75%, Glumstone's own art 71 of it, his attacks' pages
+# coming and going (a third to a half of the 2-s sets hold each) and read again, the hold ending with a quarter of the
+# first seconds' pages still out (memory). His first phase's atlas (him, his intro and attacks) at 65%: 53 MB of it.
+# A line for one atlas overrides its group's (the longest name that matches).
+# The forty-eighth run (65%): his first phase and the start of the second still slow, 88 frames over 50 ms a minute, eight
+# in a row as the fight opened. tools/readahead_sim.py (the hitches' clusters: work/t58/bursts.py) with the first phase's
+# atlas at 55%: frames over 8 ms late at 170 / 190 / 210 MB of room 126 / 81 / 49 -> 53 / 30 / 18 (at 60%: 92 / 48 / 27).
+oldman 75
+oldman_phase1 55
+# Djimmi the Great, every phase: 116-139 / 128-156 (its background ~95 MB). The forty-eighth run (his star field drawn as
+# one rectangle): 93% of frames at 60, but 86 frames over 50 ms a minute, his pages and his background's read again
+# (the simulation, the warm start on: 113 / 54 / 22 at 170 / 190 / 210 MB). The background at 60%: 20 / 13 / 11 (the boss's
+# own art at 65% as well gained nothing more).
+flyinggenielevel 75
+flyinggenielevel_bg 60
+# Grim Matchstick: 85-118 / 93-124 (background ~55, dragon ~45).
+# His third phase (the three heads: reached since 220d26b; the forty-sixth run 66-90% of frames at 60 there, 89-99%
+# before) draws 125 / 135 even at 75%: the background 56 (the spire's 360 frames, dark at night, and the sky), the
+# player 26, the rain 25, the dragon 25. The background at 60% and the rain at 50% (a soft layer): about 101 at 90%.
+dragonlevel 75
+dragonlevel_bg 60
+dragonlevel_rain 50
+# The Devil: first phase 114 / 141 (devillevelp1 66, smoke 44), his hands 110 / 130 (devillevelp3 84).
+# 2026-12-04: his third phase's atlas comes in one burst, 46 MB of new pages within 8 s (the simulation's clusters,
+# work/t58/bursts.py, with the read-ahead's age 30 and the warm start at the console's 40 MB): frames over 8 ms late at
+# 170 / 190 / 210 MB 166 / 83 / 59 at 75%, 92 / 47 / 36 at 65% (71 / 38 / 34 at 60%).
+devillevelp1 75
+devillevelp3 65
+bg_devil_smoke 50
+# The fiftieth run: his first phase hitched "every time something happened". A 90-s first phase (work/t64) draws 178 MB
+# in each 30 s (his first phase's atlas 75 MB of it, the background 32-44, the smoke 27), his attacks' pages read again. Copies to try: frames
+# over 8 ms late 337 / 223 / 133 -> 168 / 112 / 65, nearly all of what is left the third phase's first seconds.
+try devillevelp1 65
+try devillevelbg 75
+# Moonshine Mob's anteater and boss (phase 3's art only): 118-132 / 123-159.
+rumrunners_phase3 70
+# Mortimer Freeze, first two phases: 118-132 / 125-150 (its background ~95 MB).
+snowcult_background 75
+snowcult_phase2 75
+# Esther Winchester, first two phases: 91-102 / 121-125 (cowgirl_phase1 covers its cactus too).
+cowgirl_phase1 75
+cowgirl_phase2 75
+# Howling Aces: the terriers 80 / 109, the leader 103 / 115.
+dogfight_phase1 85
+dogfight_phase3 75
+# King Dice's cigar room (and the chips' room, which uses its smoke): 106 / 111, the smoke 67.
+dicecigarlevelsmoke 50
+# The Inkwell Hell map: its sweeping spotlights are 246 MB of frames (the map thrashed: 23-27 ms of loads a frame).
+world_4_spotlightsback 50
+world_4_spotlightsfront 50
+# Perilous Piers, 20-80 s in (the water): 133-145 / 149-180. At 85% still 105-110 / 127-135 from 20 s to 60 s (the
+# backstroke lobster, the rocks exploding at the end: slow in the forty-seventh run): 75%, about 105 at 90%.
+platformingharborlevel 75
+# Chef Saltbaker (the forty-sixth run: slow throughout, 42 fps, 527 MB of pages read in one fight): first phase 93 / 105
+# (an ingredient's attack atlas ~56-83 of it), second 98 / 129 (the first phase's end 58, him 51), the move into the
+# third 38 / 131 (phase2_death alone 114), fourth 82 / 94. At 75%, and his second phase and that move at 70%: about
+# 61, 66, 69 and 56 at 90%.
+# The forty-eighth run at those sizes: 69 frames over 50 ms a minute, in bursts as each ingredient's attack first comes
+# (the simulation's clusters: the lime's two atlases 45 MB, the dough's 39, the sugar's 14, the second phase's death 27,
+# the first phase's end 21, each read as it is first drawn). Those attacks at 65%, the death and the end at 60%: 177 /
+# 131 / 80 -> 125 / 72 / 49 frames over 8 ms late at 170 / 190 / 210 MB (the attacks at 70%: 139 / 90 / 54).
+saltbaker 75
+saltbaker_phase1_end 60
+saltbaker_phase2 70
+saltbaker_phase2_death 60
+saltbaker_phase1_lime 65
+saltbaker_phase1_limesmall 65
+saltbaker_phase1_dough 65
+saltbaker_phase1_doughsmall 65
+saltbaker_phase1_sugar 65
+saltbaker_phase1_strawberries 65
+# The fiftieth run (2026-12-04): still slow at each first-phase attack and the move into the second phase. Long-phase
+# traces (work/t64: the user's loadout, 45-s phases) draw 179 MB in his first phase (the sugar 40, the lime 37, the
+# dough 37) and 136 MB of new pages in the second's first 15 s (him 89, the first phase's end 47). Copies to try: frames
+# over 8 ms late at 170 / 190 / 210 MB 153 / 118 / 83 -> 72 / 45 / 32 (the second phase at 65: 102 / 54 / 40).
+try saltbaker_phase1_sugar 55
+try saltbaker_phase1_lime 55
+try saltbaker_phase1_limesmall 55
+try saltbaker_phase1_dough 55
+try saltbaker_phase1_doughsmall 55
+try saltbaker_phase1_strawberries 55
+try saltbaker_phase1_end 50
+try saltbaker_phase2_saltbaker 60
+try saltbaker_phase2_small 60
+# Rumor Honeybottoms, first phase (the forty-sixth run: 81-91% of frames at 60 there, 94-99% after, at full size; its
+# first phase read pages 4 ms a frame): 86 / 93, the level's atlas 73 of it.
+beelevel 85

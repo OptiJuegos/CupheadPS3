@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Shared settings for the Spire360 Xbox 360 projects (VS2010 + XDK, platform
+  "Xbox 360"). Import after Microsoft.Cpp.props.
+-->
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <SpireRoot>$(MSBuildThisFileDirectory)..\..\</SpireRoot>
+    <OutDir>$(SolutionDir)$(Configuration)\</OutDir>
+    <IntDir>$(Configuration)\obj\$(ProjectName)\</IntDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <PreprocessorDefinitions>_XBOX;W2C2_HOST_MEMORY;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(SpireRoot)runtime\include;$(SpireRoot)runtime\src;$(SpireRoot)third_party\w2c2\w2c2;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <!-- By extension: .c as C, .cpp as C++. The Xbox 360 platform default is
+           /TP (everything as C++), which gives file-scope consts internal
+           linkage and breaks the C runtime and translated code. -->
+      <CompileAs>Default</CompileAs>
+      <!-- /MP: one compiler process per core (translated code is many files);
+           SPIRE_JOBS in the environment caps it (/MPn: build_light.cmd). -->
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <ProcessorNumber Condition="'$(SPIRE_JOBS)' != ''">$(SPIRE_JOBS)</ProcessorNumber>
+      <WarningLevel>Level3</WarningLevel>
+      <ExceptionHandling>false</ExceptionHandling>
+      <RuntimeTypeInfo>false</RuntimeTypeInfo>
+      <StringPooling>true</StringPooling>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <!-- No fused multiply-add surprises in game-adjacent math. -->
+      <FloatingPointModel>Precise</FloatingPointModel>
+      <DisableSpecificWarnings>4996;4100;4127;4244;4245;4310;4389;4554;4701;4702;4706;4715;4146;4018;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+      <!-- Translated modules are large: one object per function group. -->
+      <AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
+    <Link>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
+    <ClCompile>
+      <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <Optimization>Full</Optimization>
+      <InlineFunctionExpansion>AnySuitable</InlineFunctionExpansion>
+      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>xapilib.lib;d3d9.lib;d3dx9.lib;xgraphics.lib;xboxkrnl.lib;xnet.lib;xaudio2.lib;x3daudio.lib;xmcore.lib;xinput2.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <OptimizeReferences>true</OptimizeReferences>
+      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
+    <ClCompile>
+      <PreprocessorDefinitions>_DEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <Optimization>Disabled</Optimization>
+      <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>xapilibd.lib;d3d9d.lib;d3dx9d.lib;xgraphicsd.lib;xboxkrnl.lib;xnetd.lib;xaudiod2.lib;x3daudiod.lib;xmcored.lib;xinput2d.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+</Project>

@@ -1,0 +1,37 @@
+# Additional reflection roots derived from executed engine IL, not CHOB references.
+# AssetUnload.DropDestroyedPauseHandlers: static OnPauseEvent read/write.
+Assembly-CSharp	LevelPauseGUI	members
+# SceneLoader.Invoke: static Internal_SceneLoaded/Unloaded/ActiveSceneChanged by name.
+UnityEngine.CoreModule	UnityEngine.SceneManagement.SceneManager	members
+# Lifecycle.NewManaged: built-in objects the engine itself creates (Effects.GetTemporary, mesh builds, Bundles.Load).
+UnityEngine.CoreModule	UnityEngine.RenderTexture	allocation
+UnityEngine.CoreModule	UnityEngine.Mesh	allocation
+UnityEngine.CoreModule	UnityEngine.AssetBundle	allocation
+# AudioManagerMixer.Init: Resources.Load of the mixer asset, outside the boot scene closure.
+Assembly-CSharp	AudioManagerMixer	members
+Assembly-CSharp	AudioManagerMixer+Groups	serialized
+# SettingsData.Save/Load: JsonUtility walks its serialized fields.
+Assembly-CSharp	SettingsData	serialized
+# TMP_FontAsset.ReadFontDefinition: Resources.Load of the font TextAssets.
+UnityEngine.CoreModule	UnityEngine.TextAsset	allocation
+# Localization asset (Resources.Load in Localization.get_Instance): its serialized graph.
+Assembly-CSharp	TranslationElement	serialized
+Assembly-CSharp	TranslationElement	list
+Assembly-CSharp	Localization+Translation	serialized
+Assembly-CSharp	Localization+Translation	array
+Assembly-CSharp	Localization+CategoryLanguageFont	serialized
+Assembly-CSharp	Localization+CategoryLanguageFont	array
+Assembly-CSharp	Localization+CategoryLanguageFonts	serialized
+Assembly-CSharp	Localization+CategoryLanguageFonts	array
+Assembly-CSharp	Localization+Categories	metadata
+Assembly-CSharp	FontLoader+FontType	metadata
+Assembly-CSharp	FontLoader+TMPFontType	metadata
+# ConsoleHost.LoadingScreen: SceneLoader.CurrentlyLoading, _instance, icon and fader by reflection.
+Assembly-CSharp	SceneLoader	members
+# TMP_Settings resources (default sprite asset and style sheet): their serialized lists.
+Assembly-CSharp	TMPro.TMP_Sprite	serialized
+Assembly-CSharp	TMPro.TMP_Sprite	list
+Assembly-CSharp	TMPro.TMP_Style	serialized
+Assembly-CSharp	TMPro.TMP_Style	list
+# The engine copies an asset's fields when the game asks for its own copy (MeshFilter.mesh, in Saltbaker).
+UnityEngine.CoreModule	UnityEngine.Mesh	members

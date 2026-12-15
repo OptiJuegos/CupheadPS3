@@ -1,0 +1,483 @@
+// csrt P/Invoke support: library resolution (PS3 static imports or .NET's dynamic probing rules), last-error
+// capture, and the few legacy [DllImport] marshalling helpers codegen needs. Modern [LibraryImport]
+// marshalling is C# (source-generated stubs + corelib marshallers), not this file.
+#define _GNU_SOURCE
+#include "csrt.h"
+
+#if defined(_WIN32)
+#include <windows.h>
+#include <objbase.h>  // CoTaskMemFree (ole32)
+#elif defined(CSHARPC_TARGET_PS3)
+#include <unistd.h>
+#elif !defined(__wasi__)
+#include <dlfcn.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+#endif
+#include <errno.h>
+#include <fcntl.h>
+#if !defined(_WIN32) && !defined(__wasi__) && !defined(CSHARPC_TARGET_PS3)
+#include <sys/ioctl.h>
+#endif
+#include "csrt_pthread.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#if defined(CSHARPC_TARGET_PS3)
+#include <math.h>
+#endif
+
+extern const csrt_ExceptionMethodTable csrt_MT_System_DllNotFoundException;
+extern const csrt_ExceptionMethodTable csrt_MT_System_EntryPointNotFoundException;
+
+static _Thread_local int s_last_pinvoke_error;
+
+/// open(2) for the corelib: variadic, so it can't be bound as a plain three-argument P/Invoke
+/// (Apple arm64 passes variadic arguments on the stack, not in registers).
+int32_t csrt_open(const char* path, int32_t flags, int32_t mode) { return open(path, flags, (mode_t)mode); }
+
+#ifndef _WIN32
+/// fcntl(2) with an int or a pointer argument, for the corelib's libSystem.Native contract (corelib/IO/SystemNative.cs):
+/// variadic too, for the same reason.
+int32_t csrt_fcntl_int(int32_t fd, int32_t command, int32_t argument) { return fcntl(fd, command, argument); }
+int32_t csrt_fcntl_ptr(int32_t fd, int32_t command, void* argument) { return fcntl(fd, command, argument); }
+#endif
+#if !defined(_WIN32) && !defined(__wasi__) && !defined(CSHARPC_TARGET_PS3)
+/// ioctl(2) with a pointer argument (FIONREAD, SIOCATMARK) for the socket contract (corelib/Net/SystemNative.Net.cs): variadic as well.
+int32_t csrt_ioctl_ptr(int32_t fd, unsigned long request, void* argument) { return ioctl(fd, request, argument); }
+#endif
+
+#ifdef _WIN32
+// SetLastError=true on Windows captures the Win32 last error (GetLastError), not errno.
+void csrt_pinvoke_clear_errno(void) { SetLastError(0); }
+void csrt_pinvoke_save_errno(void) { s_last_pinvoke_error = (int)GetLastError(); }
+int32_t csrt_get_last_system_error(void) { return (int32_t)GetLastError(); }
+void csrt_set_last_system_error(int32_t error) { SetLastError((DWORD)error); }
+#else
+void csrt_pinvoke_clear_errno(void) { errno = 0; }
+void csrt_pinvoke_save_errno(void) { s_last_pinvoke_error = errno; }
+int32_t csrt_get_last_system_error(void) { return errno; }
+void csrt_set_last_system_error(int32_t error) { errno = error; }
+#endif
+int32_t csrt_get_last_pinvoke_error(void) { return s_last_pinvoke_error; }
+void csrt_set_last_pinvoke_error(int32_t error) { s_last_pinvoke_error = error; }
+
+// ---------------------------------------------------------------------------------------------
+// Library loading. .NET on Linux probes, for DllImport("foo"): foo.so, libfoo.so, foo, libfoo
+// (names containing a path or a suffix are tried as given first); macOS the same with .dylib.
+// Windows: foo.dll, then foo (a name already ending in .dll or .exe is tried as given first).
+// ---------------------------------------------------------------------------------------------
+static csrt_String* message(const char* format, const char* a, const char* b) {
+    char buffer[1024];
+    snprintf(buffer, sizeof buffer, format, a, b);
+    return csrt_string_from_utf8(buffer);
+}
+
+#if defined(CSHARPC_TARGET_PS3)
+#define LIBRARY_KIND "statically linked library"
+
+static void throw_unavailable_library(const char* name) {
+    csrt_throw(&csrt_MT_System_DllNotFoundException.header,
+               message("Unable to load shared library '%s': %s.", name, "PS3 PPU does not support dynamic loading"));
+}
+
+void* csrt_pinvoke_load_library(const char* name, bool throw_on_error) {
+    if (throw_on_error) throw_unavailable_library(name);
+    return NULL;
+}
+
+void* csrt_pinvoke_load_library_from(const char* name, bool throw_on_error, bool app_first) {
+    (void)app_first;
+    return csrt_pinvoke_load_library(name, throw_on_error);
+}
+
+static void* find_symbol(void* handle, const char* entry) { (void)handle; (void)entry; return NULL; }
+
+typedef struct {
+    const char* name;
+    void* native;
+} StaticImport;
+
+#define STATIC_IMPORT(symbol) { .name = #symbol, .native = (void*)&symbol }
+static const StaticImport s_libc_imports[] = {
+    STATIC_IMPORT(malloc), STATIC_IMPORT(calloc), STATIC_IMPORT(realloc), STATIC_IMPORT(free),
+    STATIC_IMPORT(memcpy), STATIC_IMPORT(memmove), STATIC_IMPORT(memset), STATIC_IMPORT(memcmp),
+    STATIC_IMPORT(strlen), STATIC_IMPORT(strcmp), STATIC_IMPORT(strerror), STATIC_IMPORT(getenv),
+    STATIC_IMPORT(read), STATIC_IMPORT(write), STATIC_IMPORT(close)
+};
+static const StaticImport s_libm_imports[] = {
+    STATIC_IMPORT(sin), STATIC_IMPORT(cos), STATIC_IMPORT(sqrt), STATIC_IMPORT(pow),
+    STATIC_IMPORT(floor), STATIC_IMPORT(ceil)
+};
+static const StaticImport s_runtime_imports[] = {
+    STATIC_IMPORT(csrt_open), STATIC_IMPORT(csrt_fcntl_int), STATIC_IMPORT(csrt_fcntl_ptr),
+    STATIC_IMPORT(csrt_pinvoke_clear_errno), STATIC_IMPORT(csrt_pinvoke_save_errno),
+    STATIC_IMPORT(csrt_get_last_pinvoke_error), STATIC_IMPORT(csrt_set_last_pinvoke_error),
+    STATIC_IMPORT(csrt_get_last_system_error), STATIC_IMPORT(csrt_set_last_system_error)
+};
+#undef STATIC_IMPORT
+#define IMPORT_COUNT(array) (sizeof(array) / sizeof((array)[0]))
+
+#if defined(__PPU__) && !defined(__clang__)
+_Static_assert(sizeof(void*) == 8 && _CALL_ELF == 1, "PS3 P/Invoke requires LP64 ELFv1");
+#endif
+static void* resolve_static_import(const char* library, const char* entry) {
+    const StaticImport* imports;
+    size_t count;
+    if (strcmp(library, "libc") == 0 || strcmp(library, "c") == 0 || !*library) {
+        imports = s_libc_imports;
+        count = IMPORT_COUNT(s_libc_imports);
+    } else if (strcmp(library, "libm") == 0 || strcmp(library, "m") == 0) {
+        imports = s_libm_imports;
+        count = IMPORT_COUNT(s_libm_imports);
+    } else if (strcmp(library, "__Internal") == 0 || strcmp(library, "csrt") == 0) {
+        imports = s_runtime_imports;
+        count = IMPORT_COUNT(s_runtime_imports);
+    } else {
+        throw_unavailable_library(library);
+        return NULL;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(entry, imports[i].name) != 0) continue;
+        // All PS3 callers consume the SDK's native compact descriptor (two u32 words).
+        return imports[i].native;
+    }
+    return NULL;
+}
+#undef IMPORT_COUNT
+#else
+#if defined(_WIN32)
+#define LIBRARY_SUFFIX ".dll"
+#elif defined(__APPLE__)
+#define LIBRARY_SUFFIX ".dylib"
+#define DLL_NOT_FOUND_HINT "consider setting the DYLD_PRINT_LIBRARIES environment variable: \n%s"
+#else
+#define LIBRARY_SUFFIX ".so"
+#define DLL_NOT_FOUND_HINT "consider using a tool like strace. If you're using glibc, consider setting the LD_DEBUG environment variable: \n%s"
+#endif
+typedef struct { char* name; void* handle; bool app_first; } Library;
+static Library* s_libraries;
+static int s_library_count, s_library_cap;
+static pthread_mutex_t s_library_lock = PTHREAD_MUTEX_INITIALIZER;
+
+#ifdef _WIN32
+static DWORD s_load_error;  // under s_library_lock
+
+static void* try_open(const char* name) {
+    wchar_t wide[1024];
+    if (!MultiByteToWideChar(CP_UTF8, 0, name, -1, wide, 1024)) return NULL;
+    HMODULE module = LoadLibraryExW(wide, NULL, 0);
+    if (!module && !s_load_error) s_load_error = GetLastError();
+    return module;
+}
+
+static bool ends_with(const char* s, const char* suffix) {
+    size_t n = strlen(s), m = strlen(suffix);
+    return n >= m && _stricmp(s + n - m, suffix) == 0;
+}
+
+void* csrt_pinvoke_load_library(const char* name, bool throw_on_error) {
+    pthread_mutex_lock(&s_library_lock);
+    for (int i = 0; i < s_library_count; i++)
+        if (strcmp(s_libraries[i].name, name) == 0) { void* h = s_libraries[i].handle; pthread_mutex_unlock(&s_library_lock); return h; }
+    s_load_error = 0;
+    void* handle = NULL;
+    char candidate[1024];
+    if (ends_with(name, ".dll") || ends_with(name, ".exe")) handle = try_open(name);
+    if (!handle) { snprintf(candidate, sizeof candidate, "%s.dll", name); handle = try_open(candidate); }
+    if (!handle) handle = try_open(name);
+    if (handle) {
+        if (s_library_count == s_library_cap) {
+            s_library_cap = s_library_cap ? s_library_cap * 2 : 8;
+            s_libraries = realloc(s_libraries, sizeof *s_libraries * (size_t)s_library_cap);
+        }
+        s_libraries[s_library_count++] = (Library){ _strdup(name), handle };
+    }
+    DWORD error = s_load_error;
+    pthread_mutex_unlock(&s_library_lock);
+    if (!handle && throw_on_error) {
+        // .NET: "Unable to load DLL 'x' or one of its dependencies: <system message> (0x8007007E)"
+        char text[512] = "";
+        DWORD n = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, error,
+                                 MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), text, sizeof text, NULL);
+        while (n > 0 && (text[n - 1] == '\n' || text[n - 1] == '\r' || text[n - 1] == ' ')) text[--n] = 0;
+        char buffer[1024];
+        snprintf(buffer, sizeof buffer, "Unable to load DLL '%s' or one of its dependencies: %s (0x%08lX)",
+                 name, text, (unsigned long)HRESULT_FROM_WIN32(error));
+        csrt_throw(&csrt_MT_System_DllNotFoundException.header, csrt_string_from_utf8(buffer));
+    }
+    return handle;
+}
+
+static void* find_symbol(void* handle, const char* entry) { return (void*)GetProcAddress((HMODULE)handle, entry); }
+#define LIBRARY_KIND "DLL"
+#else
+#ifdef __wasi__
+// WASI has no dynamic libraries: csharpc rejects DllImports of other libraries at compile time, and
+// NativeLibrary.Load fails here (DllNotFoundException).
+static void* try_open(const char* name) { (void)name; return NULL; }
+static void* find_symbol(void* handle, const char* entry) { (void)handle; (void)entry; return NULL; }
+#define dlerror() "WebAssembly (WASI) has no dynamic libraries"
+#else
+static void* try_open(const char* name) { return dlopen(name, RTLD_LAZY | RTLD_GLOBAL); }
+static void* find_symbol(void* handle, const char* entry) { return dlsym(handle, entry); }
+#endif
+#define LIBRARY_KIND "shared library"
+
+/// The directory of the executable, with its trailing '/', or NULL (WASI, or the path is unknown).
+static const char* app_directory(void) {
+    static char directory[4096];
+    static int state;  // 0: not yet read, 1: known, -1: unknown; read under s_library_lock
+    if (state == 0) {
+        state = -1;
+#if defined(__wasi__)
+#elif defined(__APPLE__)
+        char path[4096];
+        uint32_t size = sizeof path;
+        if (_NSGetExecutablePath(path, &size) == 0 && realpath(path, directory)) state = 1;
+#else
+        ssize_t n = readlink("/proc/self/exe", directory, sizeof directory - 1);
+        if (n > 0) { directory[n] = 0; state = 1; }
+#endif
+        if (state == 1) {
+            char* slash = strrchr(directory, '/');
+            if (slash) slash[1] = 0; else state = -1;
+        }
+    }
+    return state == 1 ? directory : NULL;
+}
+
+/// .NET's name variations of DllImport("foo") in one directory ("" is the system's search): a name with a path
+/// or suffix as given, foo.so, libfoo.so, foo, libfoo.
+static void* open_variants(const char* directory, const char* name) {
+    void* handle = NULL;
+    char candidate[2048];
+    bool has_suffix = strstr(name, LIBRARY_SUFFIX) != NULL;
+    bool lib = strncmp(name, "lib", 3) == 0;
+    if (strchr(name, '/') || has_suffix) { snprintf(candidate, sizeof candidate, "%s%s", directory, name); handle = try_open(candidate); }
+    if (!handle) { snprintf(candidate, sizeof candidate, "%s%s" LIBRARY_SUFFIX, directory, name); handle = try_open(candidate); }
+    if (!handle && !lib) { snprintf(candidate, sizeof candidate, "%slib%s" LIBRARY_SUFFIX, directory, name); handle = try_open(candidate); }
+    if (!handle) { snprintf(candidate, sizeof candidate, "%s%s", directory, name); handle = try_open(candidate); }
+    if (!handle && !lib) { snprintf(candidate, sizeof candidate, "%slib%s", directory, name); handle = try_open(candidate); }
+    return handle;
+}
+
+static void* load_library(const char* name, bool throw_on_error, bool app_first) {
+    pthread_mutex_lock(&s_library_lock);
+    for (int i = 0; i < s_library_count; i++)
+        if (strcmp(s_libraries[i].name, name) == 0 && s_libraries[i].app_first == app_first) { void* h = s_libraries[i].handle; pthread_mutex_unlock(&s_library_lock); return h; }
+    void* handle = NULL;
+    // A P/Invoke looks next to the application first (DllImportSearchPath.AssemblyDirectory, .NET's default): where
+    // csharpc puts the native libraries of the program's packages; then the system's search. NativeLibrary.Load
+    // takes the name to the system loader as it is.
+    if (app_first && !strchr(name, '/') && app_directory()) handle = open_variants(app_directory(), name);
+    if (!handle) handle = open_variants("", name);
+    if (handle) {
+        if (s_library_count == s_library_cap) {
+            s_library_cap = s_library_cap ? s_library_cap * 2 : 8;
+            s_libraries = realloc(s_libraries, sizeof *s_libraries * (size_t)s_library_cap);
+        }
+        s_libraries[s_library_count++] = (Library){ strdup(name), handle, app_first };
+    }
+    const char* error = handle ? NULL : dlerror();
+    pthread_mutex_unlock(&s_library_lock);
+    if (!handle && throw_on_error)
+        csrt_throw(&csrt_MT_System_DllNotFoundException.header,
+                   message("Unable to load shared library '%s' or one of its dependencies. In order to help diagnose loading "
+                           "problems, " DLL_NOT_FOUND_HINT, name, error ? error : ""));
+    return handle;
+}
+
+void* csrt_pinvoke_load_library(const char* name, bool throw_on_error) { return load_library(name, throw_on_error, false); }
+// NativeLibrary.Load(name, assembly, searchPath): next to the application first when the search includes
+// DllImportSearchPath.AssemblyDirectory (the default), as a P/Invoke of that assembly would.
+void* csrt_pinvoke_load_library_from(const char* name, bool throw_on_error, bool app_first) { return load_library(name, throw_on_error, app_first); }
+static void* load_library_for_pinvoke(const char* name) { return load_library(name, true, true); }
+#endif
+#ifdef _WIN32
+// LoadLibrary searches the application's directory itself.
+static void* load_library_for_pinvoke(const char* name) { return csrt_pinvoke_load_library(name, true); }
+void* csrt_pinvoke_load_library_from(const char* name, bool throw_on_error, bool app_first) {
+    (void)app_first; // LoadLibrary's own search starts in the application's directory
+    return csrt_pinvoke_load_library(name, throw_on_error);
+}
+#endif
+#endif // CSHARPC_TARGET_PS3
+
+/// Resolves `entry` in `library` (DllImport lazy binding); throws like .NET on failure.
+void* csrt_pinvoke_resolve(const char* library, const char* entry) {
+#if defined(CSHARPC_TARGET_PS3)
+    void* symbol = resolve_static_import(library, entry);
+#else
+    void* handle = load_library_for_pinvoke(library);
+    void* symbol = find_symbol(handle, entry);
+#endif
+    if (!symbol)
+        csrt_throw(&csrt_MT_System_EntryPointNotFoundException.header,
+                   message("Unable to find an entry point named '%s' in " LIBRARY_KIND " '%s'.", entry, library));
+    return symbol;
+}
+
+/// A statically linked (weak) P/Invoke target that the linker didn't find.
+CSRT_THROWS void csrt_pinvoke_missing_entry(const char* library, const char* entry) {
+    csrt_throw(&csrt_MT_System_EntryPointNotFoundException.header,
+               message("Unable to find an entry point named '%s' in " LIBRARY_KIND " '%s'.", entry, library));
+}
+
+void* csrt_native_library_get_export(void* handle, const char* entry, bool throw_on_error) {
+    void* symbol = handle ? find_symbol(handle, entry) : NULL;
+    if (!symbol && throw_on_error)
+#if defined(CSHARPC_TARGET_PS3)
+        csrt_throw(&csrt_MT_System_EntryPointNotFoundException.header,
+                   message("Unable to find an entry point named '%s': %s.", entry, "PS3 PPU does not support dynamic library handles"));
+#else
+        csrt_throw(&csrt_MT_System_EntryPointNotFoundException.header,
+                   message("Unable to find an entry point named '%s' in " LIBRARY_KIND ".%s", entry, ""));
+#endif
+    return symbol;
+}
+
+void csrt_native_library_free(void* handle) { (void)handle; /* libraries stay loaded, like .NET's default */ }
+
+// ---------------------------------------------------------------------------------------------
+// Legacy [DllImport] string marshalling: NUL-terminated native copies, freed by the stub after the
+// call. Encodings (ModuleCodeGen.StringAnsi/Utf16/Utf8): Ansi is the system ANSI code page on
+// Windows (CP_ACP, with DllImport's default best-fit mapping) and UTF-8 elsewhere, as in .NET;
+// LPUTF8Str is UTF-8 everywhere. Returned native strings are copied and released with
+// CoTaskMemFree, which is free() on Unix.
+// ---------------------------------------------------------------------------------------------
+enum { STRING_ANSI = 0, STRING_UTF16 = 1, STRING_UTF8 = 2 };
+
+#ifdef _WIN32
+static void* ansi_to_native(const csrt_String* s) {
+    int n = s->length ? WideCharToMultiByte(CP_ACP, 0, (LPCWCH)s->chars, s->length, NULL, 0, NULL, NULL) : 0;
+    char* out = malloc((size_t)n + 1);
+    if (n) WideCharToMultiByte(CP_ACP, 0, (LPCWCH)s->chars, s->length, out, n, NULL, NULL);
+    out[n] = 0;
+    return out;
+}
+
+static csrt_String* ansi_from_native(const char* p) {
+    int bytes = (int)strlen(p);
+    int n = bytes ? MultiByteToWideChar(CP_ACP, 0, p, bytes, NULL, 0) : 0;
+    csrt_String* s = csrt_string_alloc_checked(n);
+    if (n) MultiByteToWideChar(CP_ACP, 0, p, bytes, (LPWSTR)s->chars, n);
+    return s;
+}
+#endif
+
+void* csrt_pinvoke_string_to_native(csrt_String* s, int32_t encoding) {
+    if (!s) return NULL;
+#ifdef _WIN32
+    if (encoding == STRING_ANSI) return ansi_to_native(s);
+#endif
+    if (encoding == STRING_UTF16) {
+        uint16_t* p = malloc(sizeof(uint16_t) * ((size_t)s->length + 1));
+        memcpy(p, s->chars, sizeof(uint16_t) * (size_t)s->length);
+        p[s->length] = 0;
+        return p;
+    }
+    // UTF-8: at most 3 bytes per UTF-16 unit.
+    unsigned char* out = malloc((size_t)s->length * 3 + 1);
+    size_t n = 0;
+    for (int32_t i = 0; i < s->length; i++) {
+        uint32_t cp = s->chars[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < s->length && s->chars[i + 1] >= 0xDC00 && s->chars[i + 1] <= 0xDFFF)
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (s->chars[++i] - 0xDC00);
+        else if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
+        if (cp < 0x80) out[n++] = (unsigned char)cp;
+        else if (cp < 0x800) { out[n++] = (unsigned char)(0xC0 | (cp >> 6)); out[n++] = (unsigned char)(0x80 | (cp & 0x3F)); }
+        else if (cp < 0x10000) {
+            out[n++] = (unsigned char)(0xE0 | (cp >> 12)); out[n++] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
+            out[n++] = (unsigned char)(0x80 | (cp & 0x3F));
+        } else {
+            out[n++] = (unsigned char)(0xF0 | (cp >> 18)); out[n++] = (unsigned char)(0x80 | ((cp >> 12) & 0x3F));
+            out[n++] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F)); out[n++] = (unsigned char)(0x80 | (cp & 0x3F));
+        }
+    }
+    out[n] = 0;
+    return out;
+}
+
+void csrt_pinvoke_free(void* p) { free(p); }
+
+csrt_String* csrt_pinvoke_string_from_native(void* p, int32_t encoding, bool release) {
+    if (!p) return NULL;
+    csrt_String* s;
+#ifdef _WIN32
+    if (encoding == STRING_ANSI) {
+        s = ansi_from_native(p);
+        if (release) CoTaskMemFree(p);
+        return s;
+    }
+#endif
+    if (encoding == STRING_UTF16) {
+        const uint16_t* u = p;
+        int64_t n = 0;  // 64-bit: a native string longer than .NET's limit is OutOfMemoryException, not a wrap
+        while (u[n]) n++;
+        s = csrt_string_alloc_checked(n);
+        memcpy(s->chars, u, 2 * (size_t)n);
+    } else {
+        s = csrt_string_from_utf8(p);
+    }
+#ifdef _WIN32
+    if (release) CoTaskMemFree(p);
+#else
+    if (release) free(p);
+#endif
+    return s;
+}
+
+/// string from a char*/length (new string(char*, int, int) and Marshal.PtrToStringUni).
+csrt_String* csrt_string_new_from_utf16(const uint16_t* chars, int32_t length) {
+    if (length <= 0) return csrt_string_empty_object(); // string.Empty, as .NET's constructor returns (#492)
+    csrt_String* s = csrt_string_alloc_checked(length);
+    if (length) memcpy(s->chars, chars, 2 * (size_t)length);
+    return s;
+}
+
+/// Address of a string's first char (pinning: the GC never moves objects).
+const uint16_t* csrt_string_chars(csrt_String* s) { return s ? s->chars : NULL; }
+
+// Environment.ExitCode: the process exit status when Main returns void (main shim reads it).
+static int s_exit_code;
+int32_t csrt_get_exit_code(void) { return s_exit_code; }
+void csrt_set_exit_code(int32_t code) { s_exit_code = code; }
+
+// Environment.GetEnvironmentVariables() on Unix (corelib IO/Environment.cs): the process's
+// environment block, which C# can't name (a data symbol, not a function).
+#if defined(__wasi__)
+char** __wasilibc_get_environ(void);  // wasi-libc fills `environ` lazily
+char** csrt_environ(void) { return __wasilibc_get_environ(); }
+#elif !defined(_WIN32)
+extern char** environ;
+char** csrt_environ(void) { return environ; }
+#endif
+
+// Console.Error / Console.In as TextWriter/TextReader objects (corelib) go through these.
+void csrt_console_error_write_string(csrt_String* s);
+void csrt_console_error_write_utf8(const char* text) {
+    csrt_console_error_write_string(csrt_string_from_utf8(text));
+}
+
+/// Console.In.ReadToEnd() through a stored TextReader: all of stdin as a malloc'd NUL-terminated UTF-8 buffer.
+char* csrt_console_read_to_end_utf8(void) {
+    size_t cap = 4096, n = 0, got;
+    char* buf = malloc(cap);
+    fflush(stdout);
+    while ((got = fread(buf + n, 1, cap - 1 - n, stdin)) > 0) {
+        n += got;
+        if (n == cap - 1) { cap *= 2; buf = realloc(buf, cap); }
+    }
+    buf[n] = 0;
+    return buf;
+}
+
+/// new string(char[] value, int startIndex, int length)
+csrt_String* csrt_string_new_from_char_range(csrt_Array* chars, int32_t start, int32_t length) {
+    if (!chars) csrt_throw_null_reference();
+    if (start < 0 || length < 0 || (int64_t)start + length > chars->length) csrt_throw_index_out_of_range();
+    return csrt_string_new_from_utf16((const uint16_t*)chars->data + start, length);
+}

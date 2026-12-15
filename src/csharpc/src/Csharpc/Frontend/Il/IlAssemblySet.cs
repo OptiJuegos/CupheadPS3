@@ -1,0 +1,1005 @@
+using System.Collections.Immutable;
+using System.Reflection;
+using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
+using System.Reflection.PortableExecutable;
+using Microsoft.CodeAnalysis;
+
+namespace Csharpc.Frontend.Il;
+
+/// <summary>
+/// The assemblies csharpc compiles from IL (docs/adr/0010-il-frontend.md): DLLs referenced without
+/// sources (`-r`, project &lt;Reference&gt; items). Roslyn binds the program against them as ordinary
+/// metadata references; this class connects Roslyn's PE symbols to the metadata they came from, so
+/// codegen can ask for a method's IL body and resolve the tokens inside it back to Roslyn symbols.
+/// </summary>
+public sealed class IlAssemblySet : IDisposable
+{
+    private readonly List<IlAssembly> _assemblies = [];
+    private readonly Dictionary<IAssemblySymbol, IlAssembly> _bySymbol = new(SymbolEqualityComparer.Default);
+
+    public IReadOnlyList<IlAssembly> Assemblies => _assemblies;
+
+    /// <summary>The metadata references Roslyn binds against (one per assembly).</summary>
+    public ImmutableArray<MetadataReference> References => [.. _assemblies.Select(a => a.Reference)];
+
+    public static IlAssemblySet Empty { get; } = new();
+
+    public bool IsEmpty => _assemblies.Count == 0;
+
+    /// <summary>
+    /// Assemblies other than the precompiled corelib (ADR 0015): libraries the program references, whose
+    /// failures become stubs and whose types join class-hierarchy analysis (ADR 0010).
+    /// </summary>
+    public bool HasLibraries => _assemblies.Any(a => !a.IsCoreLib);
+
+    /// <summary>True for symbols of the precompiled corelib assembly.</summary>
+    public bool IsCoreLib(ISymbol? symbol) => OwnerOf(symbol) is { IsCoreLib: true };
+
+    /// <summary>Opens and validates the assemblies; throws <see cref="InvalidOperationException"/> with a user-facing message.</summary>
+    public static IlAssemblySet Load(IEnumerable<string> paths)
+    {
+        var set = new IlAssemblySet();
+        var images = new List<(string Path, byte[] Image)>();
+        foreach (var path in paths.Select(Path.GetFullPath).Distinct(StringComparer.Ordinal))
+        {
+            if (!File.Exists(path)) throw new InvalidOperationException($"referenced assembly '{path}' not found");
+            images.Add((path, File.ReadAllBytes(path)));
+        }
+        // An implementation whose types the reference pack keeps in System.Runtime (System.Private.Uri) binds with them hidden (ImplementationTwin.cs).
+        ImplementationTwin.Prepare(images);
+        foreach (var (path, bytes) in images)
+        {
+            var pe = new PEReader(ImmutableArray.Create(bytes));
+            if (!pe.HasMetadata) throw new InvalidOperationException($"'{path}' is not a .NET assembly");
+            // ReadyToRun images (the shared framework) carry native code next to complete IL (ILLibrary);
+            // C++/CLI mixed-mode assemblies have native method bodies instead.
+            if (pe.PEHeaders.CorHeader is { } cor && (cor.Flags & (CorFlags.ILOnly | CorFlags.ILLibrary)) == 0)
+                throw new InvalidOperationException($"'{path}' contains native code (mixed-mode / C++/CLI assembly); not supported by csharpc");
+            var reader = pe.GetMetadataReader();
+            if (!reader.IsAssembly) throw new InvalidOperationException($"'{path}' is a module, not an assembly");
+            if (IsReferenceAssembly(reader))
+                throw new InvalidOperationException($"'{path}' is a reference assembly (no method bodies); reference the implementation assembly instead");
+            var reference = MetadataReference.CreateFromImage(bytes, filePath: path);
+            set._assemblies.Add(new IlAssembly(path, pe, reader, reference));
+        }
+        return set;
+    }
+
+    private static bool IsReferenceAssembly(MetadataReader reader)
+    {
+        foreach (var handle in reader.GetAssemblyDefinition().GetCustomAttributes())
+        {
+            var attribute = reader.GetCustomAttribute(handle);
+            if (attribute.Constructor.Kind != HandleKind.MemberReference) continue;
+            var parent = reader.GetMemberReference((MemberReferenceHandle)attribute.Constructor).Parent;
+            if (parent.Kind == HandleKind.TypeReference
+                && reader.GetString(reader.GetTypeReference((TypeReferenceHandle)parent).Name) == "ReferenceAssemblyAttribute")
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>Connects every assembly to its symbol in the compilation codegen uses.</summary>
+    public void Bind(Compilation compilation)
+    {
+        _bySymbol.Clear();
+        var referenced = new Dictionary<string, IAssemblySymbol>(StringComparer.OrdinalIgnoreCase);
+        foreach (var asm in compilation.SourceModule.ReferencedAssemblySymbols) referenced.TryAdd(asm.Identity.Name, asm);
+        foreach (var assembly in _assemblies)
+        {
+            var symbol = compilation.GetAssemblyOrModuleSymbol(assembly.Reference) as IAssemblySymbol
+                ?? throw new InvalidOperationException($"'{assembly.Path}' was not loaded by the compilation");
+            assembly.Bind(compilation, symbol, referenced);
+            _bySymbol[symbol] = assembly;
+        }
+    }
+
+    /// <summary>The IL assembly a symbol is defined in, or null for source/library symbols.</summary>
+    public IlAssembly? OwnerOf(ISymbol? symbol) =>
+        symbol?.ContainingAssembly is { } asm && _bySymbol.TryGetValue(asm, out var owner) ? owner : null;
+
+    public bool Contains(IAssemblySymbol? assembly) => assembly is not null && _bySymbol.ContainsKey(assembly);
+
+    public void Dispose()
+    {
+        foreach (var a in _assemblies) a.Dispose();
+    }
+}
+
+/// <summary>A type in a signature: Roslyn type plus the signature-only shapes Roslyn has no type for.</summary>
+public sealed record IlType(ITypeSymbol Type, bool IsByRef = false, bool IsPinned = false)
+{
+    public override string ToString() => (IsPinned ? "pinned " : "") + Type.ToDisplayString() + (IsByRef ? "&" : "");
+}
+
+/// <summary>Generic parameters visible in a signature: !n (the type's, outermost first) and !!n (the method's).</summary>
+public readonly record struct IlGenericContext(ImmutableArray<ITypeSymbol> TypeParameters, ImmutableArray<ITypeSymbol> MethodParameters)
+{
+    /// <summary>The context inside a definition: its containing types' parameters and its own.</summary>
+    public static IlGenericContext For(ISymbol member)
+    {
+        var method = member as IMethodSymbol;
+        var type = member as INamedTypeSymbol ?? member.ContainingType;
+        return new IlGenericContext(TypeParametersOf(type?.OriginalDefinition),
+            method is null ? [] : [.. method.OriginalDefinition.TypeParameters]);
+    }
+
+    public static ImmutableArray<ITypeSymbol> TypeParametersOf(INamedTypeSymbol? type)
+    {
+        if (type is null) return [];
+        var chain = new List<INamedTypeSymbol>();
+        for (var t = type; t is not null; t = t.ContainingType) chain.Add(t);
+        chain.Reverse();
+        return [.. chain.SelectMany(t => t.TypeParameters)];
+    }
+}
+
+/// <summary>Raised for metadata or IL that csharpc cannot (or will not) interpret.</summary>
+public sealed class IlException(string message) : Exception(message);
+
+/// <summary>One assembly compiled from IL: its PE image, metadata, and the token ↔ symbol mapping.</summary>
+public sealed class IlAssembly : IDisposable, ISignatureTypeProvider<IlType, IlGenericContext>
+{
+    public string Path { get; }
+    public PEReader Pe { get; }
+    public MetadataReader Reader { get; }
+    public MetadataReference Reference { get; }
+    public IAssemblySymbol Symbol { get; private set; } = null!;
+    public Compilation Compilation { get; private set; } = null!;
+    public string Name => Reader.GetString(Reader.GetAssemblyDefinition().Name);
+
+    /// <summary>The precompiled corelib (ADR 0015): lowered from IL, but with the source corelib's policies.</summary>
+    public bool IsCoreLib { get; }
+
+    /// <summary>An assembly of a shared framework (Microsoft.NETCore.App, Microsoft.AspNetCore.App) rather than a package or the program's own.</summary>
+    public bool IsFramework { get; }
+
+    /// <summary>Decoded bodies by generic definition (IlMethodBody.For).</summary>
+    internal Dictionary<IMethodSymbol, IlMethodBody> DecodedBodies { get; } = new(SymbolEqualityComparer.Default);
+
+    private Dictionary<string, IAssemblySymbol> _referenced = [];
+    private Dictionary<int, ISymbol>? _byToken;
+    private readonly Dictionary<EntityHandle, INamedTypeSymbol> _typeRefs = [];
+    private readonly Dictionary<(EntityHandle, IlGenericContext), ISymbol> _members = [];
+
+    internal IlAssembly(string path, PEReader pe, MetadataReader reader, MetadataReference reference)
+    {
+        Path = path;
+        Pe = pe;
+        Reader = reader;
+        Reference = reference;
+        IsCoreLib = Name == CoreLibAssembly.Name;
+        var normalized = path.Replace('\\', '/');
+        IsFramework = normalized.Contains("/shared/Microsoft.", StringComparison.Ordinal);
+    }
+
+    internal void Bind(Compilation compilation, IAssemblySymbol symbol, Dictionary<string, IAssemblySymbol> referenced)
+    {
+        Compilation = compilation;
+        Symbol = symbol;
+        _referenced = referenced;
+        _byToken = null;
+        _typeRefs.Clear();
+        _members.Clear();
+        DecodedBodies.Clear();
+    }
+
+    /// <summary>The assembly's embedded manifest resources (name, bytes), in metadata order; linked ones are skipped.</summary>
+    public IEnumerable<(string Name, byte[] Bytes)> ReadManifestResources()
+    {
+        if (Pe.PEHeaders.CorHeader is not { } cor || cor.ResourcesDirectory.Size == 0) yield break;
+        var directory = Pe.GetSectionData(cor.ResourcesDirectory.RelativeVirtualAddress);
+        foreach (var handle in Reader.ManifestResources)
+        {
+            var resource = Reader.GetManifestResource(handle);
+            if (!resource.Implementation.IsNil) continue; // linked or in another assembly
+            var block = directory.GetReader((int)resource.Offset, directory.Length - (int)resource.Offset);
+            yield return (Reader.GetString(resource.Name), block.ReadBytes(block.ReadInt32()));
+        }
+    }
+
+    /// <summary>
+    /// The string entries of the assembly's embedded `.resources` (System.Resources.ResourceReader
+    /// format): (base name, key, value), the base name being the manifest resource name without
+    /// ".resources" — what `new ResourceManager(typeof(X))` / `("Ns.Resources", assembly)` look up.
+    /// Other value types (streams, byte arrays, serialized objects) are not included.
+    /// </summary>
+    public IEnumerable<(string BaseName, string Key, string Value)> ReadStringResources()
+    {
+        foreach (var (name, bytes) in ReadManifestResources())
+            foreach (var entry in StringResources(name, bytes, $"{Name}.dll")) yield return entry;
+    }
+
+    /// <summary>
+    /// The entries of one embedded resource, when it is a `.resources` file (others: none): the base name, the key and
+    /// the string value, or, for an entry of another type, the marker NonStringPrefix + the type's name (so the runtime
+    /// can tell GetString/GetObject why it has no text instead of reporting a missing key).
+    /// </summary>
+    public static IEnumerable<(string BaseName, string Key, string Value)> StringResources(string name, byte[] bytes, string owner)
+    {
+        if (!name.EndsWith(".resources", StringComparison.Ordinal)) yield break;
+        List<ResourcesFile.Entry> entries;
+        try { entries = [.. ResourcesFile.Read(bytes)]; }
+        catch (Exception ex) when (ex is InvalidDataException or EndOfStreamException or IOException or ArgumentException or FormatException)
+        {
+            throw new IlException($"embedded resource '{name}' of {owner} is not in the .resources format: {ex.Message}");
+        }
+        var baseName = name[..^".resources".Length];
+        foreach (var entry in entries)
+            // A preserialized user type is marked with "\u0002<format>" after the type name (3: the value is the type converter's
+            // string, else a byte array, an activator stream or BinaryFormatter output the runtime can't create), so the runtime
+            // can tell it from a primitive stored by type code and say how it is stored.
+            yield return (baseName, entry.Name, entry.Text ?? NonStringPrefix + entry.TypeName + (entry.Format != 0 ? "\u0002" + entry.Format : "") + "\u0001" + entry.Value);
+    }
+
+    /// <summary>Starts the value of a resource entry that is not a string: the prefix, the type's full name, U+0001 and the value's text (corelib/Resources.cs reads it).</summary>
+    public const string NonStringPrefix = "\uFFFF\u0001";
+
+    public void Dispose() => Pe.Dispose();
+
+    // ======================================================================================
+    // Definitions: token -> symbol
+    // ======================================================================================
+
+    private Dictionary<int, ISymbol> ByToken => _byToken ??= IndexTokens();
+
+    private Dictionary<int, ISymbol> IndexTokens()
+    {
+        var index = new Dictionary<int, ISymbol>();
+        void AddType(INamedTypeSymbol type)
+        {
+            if (type.MetadataToken != 0) index[type.MetadataToken] = type;
+            foreach (var member in type.GetMembers())
+            {
+                if (member is INamedTypeSymbol nested) AddType(nested);
+                else if (member.MetadataToken != 0) index.TryAdd(member.MetadataToken, member);
+            }
+        }
+        void AddNamespace(INamespaceSymbol ns)
+        {
+            foreach (var member in ns.GetMembers())
+                if (member is INamespaceSymbol child) AddNamespace(child);
+                else if (member is INamedTypeSymbol type) AddType(type);
+        }
+        AddNamespace(Symbol.GlobalNamespace);
+        return index;
+    }
+
+    public ISymbol? Definition(EntityHandle handle) => ByToken.GetValueOrDefault(MetadataTokens.GetToken(handle));
+
+    public TypeDefinitionHandle TypeHandle(INamedTypeSymbol type) =>
+        MetadataTokens.TypeDefinitionHandle(MetadataTokens.GetRowNumber(MetadataTokens.EntityHandle(type.OriginalDefinition.MetadataToken)));
+
+    public TypeDefinition TypeDefinitionOf(INamedTypeSymbol type) => Reader.GetTypeDefinition(TypeHandle(type));
+
+    public MethodDefinition MethodDefinitionOf(IMethodSymbol method) =>
+        Reader.GetMethodDefinition(MetadataTokens.MethodDefinitionHandle(MetadataTokens.GetRowNumber(MetadataTokens.EntityHandle(method.OriginalDefinition.MetadataToken))));
+
+    public PropertyDefinition PropertyDefinitionOf(IPropertySymbol property) =>
+        Reader.GetPropertyDefinition(MetadataTokens.PropertyDefinitionHandle(MetadataTokens.GetRowNumber(MetadataTokens.EntityHandle(property.OriginalDefinition.MetadataToken))));
+
+    public EventDefinition EventDefinitionOf(IEventSymbol e) =>
+        Reader.GetEventDefinition(MetadataTokens.EventDefinitionHandle(MetadataTokens.GetRowNumber(MetadataTokens.EntityHandle(e.OriginalDefinition.MetadataToken))));
+
+    public FieldDefinition FieldDefinitionOf(IFieldSymbol field) =>
+        Reader.GetFieldDefinition(MetadataTokens.FieldDefinitionHandle(MetadataTokens.GetRowNumber(MetadataTokens.EntityHandle(field.OriginalDefinition.MetadataToken))));
+
+    /// <summary>
+    /// One thing the module constructor (`&lt;Module&gt;..cctor`) does: call a static method, with no argument or with a new
+    /// instance of a class (<c>newobj C::.ctor(); call M(C)</c>, a registration some generators emit).
+    /// </summary>
+    public sealed record ModuleConstructorStep(IMethodSymbol Method, IMethodSymbol? NewArgument);
+
+    /// <summary>
+    /// What the module constructor (`&lt;Module&gt;..cctor`, which Roslyn's symbols hide) does: for C#, call the
+    /// [ModuleInitializer] methods in the order csc chose; also <c>newobj C::.ctor(); call M(C)</c>, and
+    /// <c>ldnull; call GC.KeepAlive</c> (nothing). A module constructor doing anything else (IL weavers) is rejected rather
+    /// than half run.
+    /// </summary>
+    public List<ModuleConstructorStep> ModuleConstructorSteps()
+    {
+        List<ModuleConstructorStep> steps = [];
+        var module = Reader.GetTypeDefinition(MetadataTokens.TypeDefinitionHandle(1)); // <Module> is always row 1
+        foreach (var handle in module.GetMethods())
+        {
+            var definition = Reader.GetMethodDefinition(handle);
+            if (!Reader.StringComparer.Equals(definition.Name, ".cctor") || definition.RelativeVirtualAddress == 0) continue;
+            var instructions = IlDecoder.Decode(Pe.GetMethodBody(definition.RelativeVirtualAddress).GetILReader()).Where(i => i.OpCode != ILOpCode.Nop).ToList();
+            IlException Unsupported(IlInstruction instruction) =>
+                new($"the module constructor of {Name} does more than call module initializers ({instruction}); not supported by csharpc yet");
+            for (var k = 0; k < instructions.Count; k++)
+            {
+                var instruction = instructions[k];
+                switch (instruction.OpCode)
+                {
+                    case ILOpCode.Ret: break;
+                    case ILOpCode.Call when Definition(MetadataTokens.EntityHandle(instruction.Token)) is IMethodSymbol { IsStatic: true, Parameters.Length: 0 } target:
+                        steps.Add(new ModuleConstructorStep(target, null));
+                        break;
+                    // ldnull; call GC.KeepAlive(object): keeps nothing alive.
+                    case ILOpCode.Ldnull when k + 1 < instructions.Count && instructions[k + 1].OpCode == ILOpCode.Call
+                            && ResolveMember(instructions[k + 1].Token, default) is IMethodSymbol { Name: "KeepAlive", IsStatic: true, Parameters.Length: 1, ContainingType: { Name: "GC" } gc }
+                            && gc.ContainingNamespace?.ToDisplayString() == "System":
+                        k++;
+                        break;
+                    // newobj C::.ctor(); call static M(C)
+                    case ILOpCode.Newobj when k + 1 < instructions.Count && instructions[k + 1].OpCode == ILOpCode.Call
+                            && ResolveMember(instruction.Token, default) is IMethodSymbol { MethodKind: MethodKind.Constructor, Parameters.Length: 0, ContainingType: { TypeKind: TypeKind.Class, IsAbstract: false } created } constructor
+                            && ResolveMember(instructions[k + 1].Token, default) is IMethodSymbol { IsStatic: true, Parameters.Length: 1, ReturnsVoid: true } registration
+                            && registration.Parameters[0].RefKind == RefKind.None && !registration.IsGenericMethod
+                            && (registration.Parameters[0].Type.SpecialType == SpecialType.System_Object
+                                || created.AllInterfaces.Contains(registration.Parameters[0].Type, SymbolEqualityComparer.Default)
+                                || InheritsFrom(created, registration.Parameters[0].Type)):
+                        steps.Add(new ModuleConstructorStep(registration, constructor));
+                        k++;
+                        break;
+                    default:
+                        throw Unsupported(instruction);
+                }
+            }
+        }
+        return steps;
+
+        static bool InheritsFrom(INamedTypeSymbol type, ITypeSymbol baseType)
+        {
+            for (INamedTypeSymbol? t = type; t is not null; t = t.BaseType)
+                if (SymbolEqualityComparer.Default.Equals(t, baseType)) return true;
+            return false;
+        }
+    }
+
+    /// <summary>Every method the module constructor calls (<see cref="ModuleConstructorSteps"/>): the roots it adds.</summary>
+    public IEnumerable<IMethodSymbol> ModuleConstructorMethods() =>
+        ModuleConstructorSteps().SelectMany(s => s.NewArgument is { } constructor ? [constructor, s.Method] : new[] { s.Method });
+
+    /// <summary>The IL body of a method defined in this assembly (null: abstract, extern, runtime-implemented).</summary>
+    public MethodBodyBlock? Body(IMethodSymbol method)
+    {
+        if (method.OriginalDefinition.MetadataToken == 0) throw new IlException($"'{method}' has no metadata definition (synthesized by Roslyn)");
+        var definition = MethodDefinitionOf(method);
+        return definition.RelativeVirtualAddress == 0 ? null : Pe.GetMethodBody(definition.RelativeVirtualAddress);
+    }
+
+    /// <summary>The initial data of a field with an RVA (array initializers, UTF-8 / span literals).</summary>
+    public byte[] FieldData(IFieldSymbol field, int size)
+    {
+        var definition = FieldDefinitionOf(field);
+        var rva = definition.GetRelativeVirtualAddress();
+        if (rva == 0) throw new IlException($"field '{field}' has no initial data (RVA)");
+        var block = Pe.GetSectionData(rva);
+        if (block.Length < size) throw new IlException($"field '{field}': its RVA data is shorter than {size} bytes");
+        return block.GetContent(0, size).ToArray();
+    }
+
+    /// <summary>
+    /// Roslyn hides a field-like event's backing field (same name as the event) from its PE symbols;
+    /// IL accessors still read and write it. The event symbol stands for the field (its storage slot).
+    /// </summary>
+    private IEventSymbol? EventOfBackingField(FieldDefinitionHandle handle)
+    {
+        var field = Reader.GetFieldDefinition(handle);
+        var name = Reader.GetString(field.Name);
+        return Definition(field.GetDeclaringType()) is INamedTypeSymbol owner
+            ? owner.GetMembers(name).OfType<IEventSymbol>().FirstOrDefault()
+            : null;
+    }
+
+    /// <summary>Does the event have a backing field (a field-like event compiled from C#)?</summary>
+    public bool HasBackingField(IEventSymbol e)
+    {
+        var type = TypeDefinitionOf(e.ContainingType);
+        foreach (var handle in type.GetFields())
+            if (Reader.StringComparer.Equals(Reader.GetFieldDefinition(handle).Name, e.Name)) return true;
+        return false;
+    }
+
+    /// <summary>The FieldDef behind a field-like event (the field named like the event), or null.</summary>
+    public (FieldDefinitionHandle Handle, FieldDefinition Definition)? BackingFieldOf(IEventSymbol e)
+    {
+        var type = TypeDefinitionOf(e.ContainingType);
+        foreach (var handle in type.GetFields())
+        {
+            var definition = Reader.GetFieldDefinition(handle);
+            if (Reader.StringComparer.Equals(definition.Name, e.Name)) return (handle, definition);
+        }
+        return null;
+    }
+
+    /// <summary>Explicit class size (.size) of a type, 0 if none.</summary>
+    public int ClassSize(INamedTypeSymbol type) => TypeDefinitionOf(type).GetLayout().Size;
+
+    public string UserString(int token) => Reader.GetUserString(MetadataTokens.UserStringHandle(token & 0x00FFFFFF));
+
+    // ======================================================================================
+    // Tokens in method bodies -> symbols
+    // ======================================================================================
+
+    public ITypeSymbol ResolveType(int token, IlGenericContext context) => ResolveType(MetadataTokens.EntityHandle(token), context).Type;
+
+    public IlType ResolveType(EntityHandle handle, IlGenericContext context)
+    {
+        switch (handle.Kind)
+        {
+            case HandleKind.TypeDefinition:
+                return new IlType(Definition(handle) as INamedTypeSymbol
+                    ?? throw new IlException($"type definition 0x{MetadataTokens.GetToken(handle):X8} has no symbol"));
+            case HandleKind.TypeReference:
+                return new IlType(ResolveTypeReference((TypeReferenceHandle)handle));
+            case HandleKind.TypeSpecification:
+                return Reader.GetTypeSpecification((TypeSpecificationHandle)handle).DecodeSignature(this, context);
+            default:
+                throw new IlException($"token 0x{MetadataTokens.GetToken(handle):X8} is not a type");
+        }
+    }
+
+    private static readonly Dictionary<string, string> CoreLibInternalTypes = new(StringComparer.Ordinal)
+    {
+        ["System.Collections.Generic.NonRandomizedStringEqualityComparer"] = "CsharpcCoreLib.UpstreamNonRandomizedStringEqualityComparer",
+        ["System.Collections.Generic.RandomizedStringEqualityComparer"] = "CsharpcCoreLib.UpstreamNonRandomizedStringEqualityComparer",
+        ["System.Collections.Generic.IInternalStringEqualityComparer"] = "CsharpcCoreLib.UpstreamInternalStringEqualityComparer",
+    };
+
+    private INamedTypeSymbol ResolveTypeReference(TypeReferenceHandle handle)
+    {
+        if (_typeRefs.TryGetValue(handle, out var cached)) return cached;
+        var reference = Reader.GetTypeReference(handle);
+        var name = Reader.GetString(reference.Name);
+        var ns = Reader.GetString(reference.Namespace);
+        var full = ns.Length > 0 ? ns + "." + name : name;
+        INamedTypeSymbol? result;
+        switch (reference.ResolutionScope.Kind)
+        {
+            case HandleKind.TypeReference:
+                var outer = ResolveTypeReference((TypeReferenceHandle)reference.ResolutionScope);
+                result = outer.GetTypeMembers().FirstOrDefault(t => t.MetadataName == name);
+                break;
+            case HandleKind.AssemblyReference:
+                var assemblyName = Reader.GetString(Reader.GetAssemblyReference((AssemblyReferenceHandle)reference.ResolutionScope).Name);
+                if (!_referenced.TryGetValue(assemblyName, out var assembly))
+                {
+                    // The corelib bound from its sources (--corelib source, CSHARPC_CHECK_CORELIB): its types are in the binding compilation, not in an
+                    // assembly of their own. The slice of CoreLib types (UpstreamSupport, the string comparers) calls them.
+                    if (assemblyName == "CsharpcCoreLib" && Compilation.GetTypeByMetadataName(full) is { } fromSource)
+                    {
+                        result = fromSource;
+                        break;
+                    }
+                    throw new IlException($"'{full}' is defined in assembly '{assemblyName}', which '{Name}' references but csharpc was not given (pass it with -r)");
+                }
+                result = assembly.GetTypeByMetadataName(full) ?? assembly.ResolveForwardedType(full) ?? Compilation.GetTypeByMetadataName(full);
+                // System.RuntimeType, CoreLib's internal implementation of System.Type: csharpc's Type objects are all of one runtime class,
+                // so framework IL that casts to it or names it in a signature (RuntimeTypeHandle's members) means System.Type.
+                if (result is null && full == "System.RuntimeType" && assemblyName == "System.Private.CoreLib") result = Compilation.GetTypeByMetadataName("System.Type");
+                // CoreLib's internal comparer family for string keys (OrderedDictionary, SortedSet... name it): csharpc's own types of the same shape,
+                // as the slicer's profile redirects them (tools/il-first/slicer, "no special comparer").
+                if (result is null && assemblyName == "System.Private.CoreLib" && CoreLibInternalTypes.TryGetValue(full, out var internalType))
+                    result = Compilation.GetTypeByMetadataName(internalType);
+                break;
+            case HandleKind.ModuleDefinition:
+                result = Symbol.GetTypeByMetadataName(full);
+                break;
+            default:
+                throw new IlException($"type reference '{full}' with a {reference.ResolutionScope.Kind} scope (multi-module assembly)");
+        }
+        return _typeRefs[handle] = result ?? throw new IlException($"type '{full}' referenced by '{Name}' was not found");
+    }
+
+    /// <summary>
+    /// A private field of a built-in type that the reference pack doesn't declare and CoreLib's IL reads or writes: Int128's and UInt128's
+    /// <c>_lower</c> / <c>_upper</c>, decimal's <c>_flags</c> / <c>_hi32</c> / <c>_lo64</c>. csharpc lays these types out as .NET does (an
+    /// LLVM i128 in target byte order; decimal as { int, uint, ulong }), so the field is the value's bytes at
+    /// <paramref name="offset"/> (FunctionCodeGen.BuiltinPrivateFields.cs).
+    /// </summary>
+    public bool IsBuiltinPrivateField(int token, IlGenericContext context, out int offset, out SpecialType type) =>
+        IsBuiltinPrivateField(token, context, out offset, out type, out _);
+
+    /// <summary>
+    /// As above; <paramref name="afterHeader"/> is true for a field of a built-in reference type (string's _stringLength and _firstChar, which
+    /// the String members hosted from CoreLib IL read through `this`): its offset counts from the end of the object header (the method-table
+    /// pointer), whose size follows the target's pointer size (csrt_String in src/runtime/csrt.h: { mt, int32 length, uint16 chars[] }).
+    /// </summary>
+    public bool IsBuiltinPrivateField(int token, IlGenericContext context, out int offset, out SpecialType type, out bool afterHeader, bool bigEndian = false)
+    {
+        (offset, type, afterHeader) = (0, SpecialType.None, false);
+        var handle = MetadataTokens.EntityHandle(token);
+        if (handle.Kind != HandleKind.MemberReference) return false;
+        var reference = Reader.GetMemberReference((MemberReferenceHandle)handle);
+        if (reference.GetKind() != MemberReferenceKind.Field || reference.Parent.Kind is not (HandleKind.TypeReference or HandleKind.TypeDefinition)) return false;
+        var name = Reader.GetString(reference.Name);
+        if (name is not ("_lower" or "_upper" or "_flags" or "_hi32" or "_lo64" or "m_value" or "_dateData" or "_ticks" or "_stringLength" or "_firstChar")) return false;
+        var owner = ResolveType(reference.Parent, context).Type;
+        if (owner.SpecialType == SpecialType.System_String)
+        {
+            (offset, type, afterHeader) = name switch
+            {
+                "_stringLength" => (0, SpecialType.System_Int32, true),
+                "_firstChar" => (4, SpecialType.System_Char, true),
+                _ => (0, SpecialType.None, false),
+            };
+            return type != SpecialType.None;
+        }
+        (offset, type) = (owner, name) switch
+        {
+            (_, "_lower") when CodeGen.Int128Support.Is128(owner) => (bigEndian ? 8 : 0, SpecialType.System_UInt64),
+            (_, "_upper") when CodeGen.Int128Support.Is128(owner) => (bigEndian ? 0 : 8, SpecialType.System_UInt64),
+            ({ SpecialType: SpecialType.System_Decimal }, "_flags") => (0, SpecialType.System_Int32),
+            ({ SpecialType: SpecialType.System_Decimal }, "_hi32") => (4, SpecialType.System_UInt32),
+            ({ SpecialType: SpecialType.System_Decimal }, "_lo64") => (8, SpecialType.System_UInt64),
+            // A primitive's own value (int.m_value, which the members hosted from its IL read through `this`), DateTime's _dateData and
+            // TimeSpan's _ticks: csharpc's representation of each is that value itself.
+            ({ SpecialType: >= SpecialType.System_Boolean and <= SpecialType.System_Double or SpecialType.System_IntPtr or SpecialType.System_UIntPtr }, "m_value") => (0, owner.SpecialType),
+            ({ SpecialType: SpecialType.System_DateTime }, "_dateData") => (0, SpecialType.System_UInt64),
+            (_, "_ticks") when CodeGen.BclValueTypes.IsTimeSpan(owner) => (0, SpecialType.System_Int64),
+            _ => (0, SpecialType.None),
+        };
+        return type != SpecialType.None;
+    }
+
+    /// <summary>
+    /// Span&lt;T&gt;'s and ReadOnlySpan&lt;T&gt;'s private fields (_reference, _length), which CoreLib's IL reads (string.CopyTo(Span&lt;char&gt;):
+    /// `ref destination._reference`): csharpc's span is .NET's layout, { ref T, int } (TypeMapper), so they are its two members.
+    /// </summary>
+    public bool IsSpanPrivateField(int token, IlGenericContext context, out INamedTypeSymbol? span, out bool isReference)
+    {
+        (span, isReference) = (null, false);
+        var handle = MetadataTokens.EntityHandle(token);
+        if (handle.Kind != HandleKind.MemberReference) return false;
+        var reference = Reader.GetMemberReference((MemberReferenceHandle)handle);
+        if (reference.GetKind() != MemberReferenceKind.Field || reference.Parent.Kind != HandleKind.TypeSpecification) return false;
+        var name = Reader.GetString(reference.Name);
+        if (name is not ("_reference" or "_length")) return false;
+        if (ResolveType(reference.Parent, context).Type is not INamedTypeSymbol { MetadataName: "Span`1" or "ReadOnlySpan`1", ContainingType: null } owner) return false;
+        (span, isReference) = (owner, name == "_reference");
+        return true;
+    }
+
+    /// <summary>
+    /// Vector128&lt;T&gt;'s private halves (_lower, _upper), which CoreLib's Vector128 math IL reads when Vector128.IsHardwareAccelerated is false
+    /// (wasm32): csharpc represents Vector128&lt;T&gt; as &lt;16 x i8&gt; and Vector64&lt;T&gt; as &lt;8 x i8&gt;, so the halves are bytes 0..7 and 8..15.
+    /// </summary>
+    public bool IsVector128PrivateField(int token, IlGenericContext context, out INamedTypeSymbol? vector128, out bool isUpper)
+    {
+        (vector128, isUpper) = (null, false);
+        var handle = MetadataTokens.EntityHandle(token);
+        if (handle.Kind != HandleKind.MemberReference) return false;
+        var reference = Reader.GetMemberReference((MemberReferenceHandle)handle);
+        if (reference.GetKind() != MemberReferenceKind.Field || reference.Parent.Kind != HandleKind.TypeSpecification) return false;
+        var name = Reader.GetString(reference.Name);
+        if (name is not ("_lower" or "_upper")) return false;
+        if (ResolveType(reference.Parent, context).Type is not INamedTypeSymbol { MetadataName: "Vector128`1", ContainingType: null } owner
+            || owner.ContainingNamespace?.ToDisplayString() != "System.Runtime.Intrinsics")
+            return false;
+        (vector128, isUpper) = (owner, name == "_upper");
+        return true;
+    }
+
+    /// <summary>A field, method or constructor token (FieldDef, MethodDef, MemberRef, MethodSpec).</summary>
+    public ISymbol ResolveMember(int token, IlGenericContext context)
+    {
+        var handle = MetadataTokens.EntityHandle(token);
+        if (_members.TryGetValue((handle, context), out var cached)) return cached;
+        ISymbol result = handle.Kind switch
+        {
+            HandleKind.MethodDefinition or HandleKind.FieldDefinition =>
+                Definition(handle) ?? (handle.Kind == HandleKind.FieldDefinition ? EventOfBackingField((FieldDefinitionHandle)handle) : null)
+                ?? throw new IlException($"member 0x{token:X8} has no symbol (unsupported signature?)"),
+            HandleKind.MemberReference => ResolveMemberReference((MemberReferenceHandle)handle, context),
+            HandleKind.MethodSpecification => ResolveMethodSpecification((MethodSpecificationHandle)handle, context),
+            _ => throw new IlException($"token 0x{token:X8} is not a member"),
+        };
+        return _members[(handle, context)] = result;
+    }
+
+    private IMethodSymbol ResolveMethodSpecification(MethodSpecificationHandle handle, IlGenericContext context)
+    {
+        var spec = Reader.GetMethodSpecification(handle);
+        var method = ResolveMember(MetadataTokens.GetToken(spec.Method), context) as IMethodSymbol
+            ?? throw new IlException("method specification of a non-method");
+        var arguments = spec.DecodeSignature(this, context);
+        if (arguments.Any(a => a.IsByRef)) throw new IlException($"by-ref type argument for '{method}'");
+        return method.Construct([.. arguments.Select(a => a.Type)]);
+    }
+
+    /// <summary>
+    /// A method of an array type itself (a MemberRef whose parent is an array TypeSpec): the runtime-provided
+    /// constructor, Get, Set and Address of rectangular arrays, which have no symbol in Roslyn.
+    /// </summary>
+    public bool TryArrayAccessor(int token, IlGenericContext context, out IArrayTypeSymbol array, out string name, out int parameterCount)
+    {
+        array = null!;
+        name = "";
+        parameterCount = 0;
+        var handle = MetadataTokens.EntityHandle(token);
+        if (handle.Kind != HandleKind.MemberReference) return false;
+        var reference = Reader.GetMemberReference((MemberReferenceHandle)handle);
+        if (reference.Parent.Kind != HandleKind.TypeSpecification || reference.GetKind() != MemberReferenceKind.Method) return false;
+        if (ResolveType(reference.Parent, context).Type is not IArrayTypeSymbol arrayType) return false;
+        array = arrayType;
+        name = Reader.GetString(reference.Name);
+        parameterCount = reference.DecodeMethodSignature(this, context).ParameterTypes.Length;
+        return true;
+    }
+
+    private ISymbol ResolveMemberReference(MemberReferenceHandle handle, IlGenericContext context)
+    {
+        var reference = Reader.GetMemberReference(handle);
+        var name = Reader.GetString(reference.Name);
+        var parent = reference.Parent.Kind switch
+        {
+            HandleKind.TypeDefinition or HandleKind.TypeReference or HandleKind.TypeSpecification => ResolveType(reference.Parent, context).Type,
+            HandleKind.MethodDefinition => throw new IlException($"vararg call site of '{name}'"),
+            _ => throw new IlException($"member reference '{name}' with a {reference.Parent.Kind} parent"),
+        };
+        if (parent is IArrayTypeSymbol array)
+            throw new IlException($"multi-dimensional array accessor '{array}::{name}'");
+        if (parent is not INamedTypeSymbol owner) throw new IlException($"member '{name}' of '{parent}'");
+        var definition = owner.OriginalDefinition;
+        var ownerContext = new IlGenericContext(IlGenericContext.TypeParametersOf(definition), []);
+
+        if (reference.GetKind() == MemberReferenceKind.Field)
+        {
+            var fieldType = reference.DecodeFieldSignature(this, ownerContext);
+            for (INamedTypeSymbol? t = definition; t is not null; t = t.BaseType?.OriginalDefinition)
+            {
+                var field = t.GetMembers(name).OfType<IFieldSymbol>().FirstOrDefault(f => SameType(f.Type, fieldType.Type))
+                    ?? t.GetMembers(name).OfType<IFieldSymbol>().FirstOrDefault();
+                if (field is not null) return OnConstructed(owner, field);
+                // A field-like event's backing field (hidden from Roslyn's symbols), as a FieldDef token resolves.
+                if (t.GetMembers(name).OfType<IEventSymbol>().FirstOrDefault() is { } backed) return OnConstructed(owner, backed);
+            }
+            // A CoreLib-internal field the reference pack lacks: the field of the type's corelib shadow that stands for it
+            // (SpinWait.SpinCountForSpinBeforeWait, which SemaphoreSlim reads; NumberFormatInfo._numberGroupSizes, which the framework's
+            // number formatting reads).
+            if (ShadowedField(definition, name) is { } shadowedField) return shadowedField;
+            // A static readonly field the replacement keeps as a lazily initialized static property (CompareInfo.Invariant): its getter,
+            // which ldsfld calls (FunctionCodeGen.IlInstructions.cs).
+            if (ShadowedStaticProperty(definition, name) is { } getter) return getter;
+            throw new IlException($"field '{owner}.{name}' not found");
+        }
+
+        var blobReader = Reader.GetBlobReader(reference.Signature);
+        var header = Reader.GetBlobReader(reference.Signature).ReadSignatureHeader();
+        if (header.CallingConvention == SignatureCallingConvention.VarArgs) throw new IlException($"vararg method '{owner}.{name}'");
+        var arity = header.IsGeneric ? PeekGenericArity(blobReader) : 0;
+        // Before the search below, which would decode the (ref T, int) signature in the context of a base type that has no !0.
+        if (name == ".ctor" && definition.MetadataName is "Span`1" or "ReadOnlySpan`1" && ShadowedMember(owner, definition, reference, name, arity, header) is { } spanCreate) return spanCreate;
+        for (INamedTypeSymbol? t = definition; t is not null; t = t.BaseType?.OriginalDefinition)
+        {
+            var typeContext = new IlGenericContext(IlGenericContext.TypeParametersOf(t), []);
+            foreach (var candidate in t.GetMembers(name).OfType<IMethodSymbol>())
+            {
+                if (candidate.Arity != arity || candidate.IsStatic == header.IsInstance) continue;
+                var signature = reference.DecodeMethodSignature(this, typeContext with { MethodParameters = [.. candidate.TypeParameters] });
+                if (Matches(candidate, signature)) return OnConstructed(owner, candidate);
+            }
+        }
+        // A member of System.Private.CoreLib the reference pack doesn't have (Debug.SetProvider, which System.Diagnostics.TraceSource
+        // calls; string.GetRawStringData and the other internals the framework's own CoreLib IL calls): the corelib shadow that implements it.
+        if (ShadowedMember(owner, definition, reference, name, arity, header) is { } shadowed) return shadowed;
+        if (!header.IsInstance && HostedMember(definition, reference, name, arity) is { } hosted) return hosted;
+        throw new IlException($"method '{owner}.{name}' with the referenced signature not found");
+    }
+
+    private IMethodSymbol? ShadowedStaticProperty(INamedTypeSymbol definition, string name)
+    {
+        if (definition.ContainingType is not null || definition.IsGenericType) return null;
+        var full = definition.ContainingNamespace is { IsGlobalNamespace: false } ns ? ns.ToDisplayString() + "." + definition.MetadataName : definition.MetadataName;
+        foreach (var declaration in CoreLibAssembly.ShadowsOf(Compilation))
+            if (!declaration.MembersOnly && declaration.Real == full && Compilation.GetTypeByMetadataName(declaration.Shadow) is { } shadow
+                && shadow.GetMembers(name).OfType<IPropertySymbol>().FirstOrDefault(p => p.IsStatic && p.Parameters.IsEmpty) is { GetMethod: { } get })
+                return get;
+        return null;
+    }
+
+    /// <summary>
+    /// A non-public static helper of a built-in type that the reference pack doesn't declare (UInt128.LeadingZeroCountAsInt32, ulong's
+    /// private TryConvertFromChecked&lt;TOther&gt;), which the slice carries in the type's host class next to the members that call it
+    /// (tools/il-first/slicer: `host:` roots and what they reach).
+    /// </summary>
+    private IMethodSymbol? HostedMember(INamedTypeSymbol definition, MemberReference reference, string name, int arity)
+    {
+        if (definition.ContainingType is not null) return null;
+        var full = definition.ContainingNamespace is { IsGlobalNamespace: false } ns ? ns.ToDisplayString() + "." + definition.MetadataName : definition.MetadataName;
+        if (!UpstreamSlice.MemberClasses.TryGetValue(full, out var classes)) return null;
+        foreach (var className in classes)
+            foreach (var holder in Compilation.GetTypesByMetadataName(className))
+                foreach (var candidate in holder.GetMembers(name).OfType<IMethodSymbol>())
+                {
+                    if (!candidate.IsStatic || candidate.Arity != arity) continue;
+                    var signature = reference.DecodeMethodSignature(this, new IlGenericContext([], [.. candidate.TypeParameters]));
+                    if (Matches(candidate, signature)) return candidate;
+                }
+        return null;
+    }
+
+    /// <summary>
+    /// The corelib's implementation of a CoreLib-internal method the reference pack lacks: a static of the type's shadow or of a
+    /// [ShadowMembers] class for it; an instance method of a (possibly generic) type shadow; or, for an instance method, a
+    /// [ShadowInstance] static taking the receiver first. The IL call then targets that member directly, as for a static.
+    /// </summary>
+    private IMethodSymbol? ShadowedMember(INamedTypeSymbol owner, INamedTypeSymbol definition, MemberReference reference, string name, int arity, SignatureHeader header)
+    {
+        // new Span<T>(ref T, int) / new ReadOnlySpan<T>(ref readonly T, int): CoreLib's internal constructors, which csharpc's span structs
+        // don't declare; MemoryMarshal.CreateSpan / CreateReadOnlySpan build the same value (the call site treats the result as the new object).
+        if (name == ".ctor" && header.IsInstance && definition.MetadataName is "Span`1" or "ReadOnlySpan`1" && definition.ContainingNamespace.ToDisplayString() == "System")
+        {
+            var spanSignature = reference.DecodeMethodSignature(this, new IlGenericContext(IlGenericContext.TypeParametersOf(definition), []));
+            if (spanSignature.ParameterTypes is [{ IsByRef: true }, { Type.SpecialType: SpecialType.System_Int32 }]
+                && Compilation.GetTypeByMetadataName("System.Runtime.InteropServices.MemoryMarshal") is { } marshal
+                && marshal.GetMembers(definition.Name == "Span" ? "CreateSpan" : "CreateReadOnlySpan").OfType<IMethodSymbol>()
+                    .FirstOrDefault(m => m.Arity == 1 && m.Parameters.Length == 2) is { } create)
+                return create.Construct(owner.TypeArguments[0]);
+        }
+        if (definition.ContainingType is null && definition.MetadataName is "Task" or "Task`1" && definition.ContainingNamespace.ToDisplayString() == "System.Threading.Tasks"
+            && TaskInternalMember(owner, reference, name, arity, header) is { } taskMember)
+            return taskMember;
+        // new Lock(bool useTrivialWaits), CoreLib-internal (the framework's ManualResetEventSlim): the flag only chooses how .NET's lock
+        // parks a waiter, which csharpc's runtime lock decides itself, so it is the public new Lock().
+        if (name == ".ctor" && header.IsInstance && definition.MetadataName == "Lock" && definition.ContainingType is null
+            && definition.ContainingNamespace.ToDisplayString() == "System.Threading"
+            && reference.DecodeMethodSignature(this, new IlGenericContext([], [])).ParameterTypes is [{ Type.SpecialType: SpecialType.System_Boolean }]
+            && definition.InstanceConstructors.FirstOrDefault(c => c.Parameters.IsEmpty) is { } plainLock)
+            return plainLock;
+        if (definition.ContainingType is not null) return null;
+        var full = definition.ContainingNamespace is { IsGlobalNamespace: false } ns ? ns.ToDisplayString() + "." + definition.MetadataName : definition.MetadataName;
+        foreach (var declaration in CoreLibAssembly.ShadowsOf(Compilation))
+        {
+            if (declaration.Real != full || Compilation.GetTypeByMetadataName(declaration.Shadow) is not { } container) continue;
+            // An internal constructor of a value type whose shadow carries only members: a [ShadowConstructor] static factory with the
+            // constructor's parameters; `newobj` takes the factory's result as the new value (FunctionCodeGen.IlCalls.cs).
+            if (name == ".ctor" && header.IsInstance && declaration.MembersOnly && definition.IsValueType && arity == 0)
+            {
+                var ctorSignature = reference.DecodeMethodSignature(this, new IlGenericContext([], []));
+                foreach (var factory in container.GetMembers().OfType<IMethodSymbol>())
+                    if (factory.IsStatic && SameType(factory.ReturnType, definition) && factory.GetAttributes().Any(a => a.AttributeClass?.Name == "ShadowConstructorAttribute")
+                        && factory.Parameters.Length == ctorSignature.ParameterTypes.Length
+                        && factory.Parameters.Zip(ctorSignature.ParameterTypes).All(p => (p.First.RefKind != RefKind.None) == p.Second.IsByRef && SameType(p.First.Type, p.Second.Type)))
+                        return factory;
+                continue;
+            }
+            var typeContext = new IlGenericContext(IlGenericContext.TypeParametersOf(container), []);
+            foreach (var candidate in container.GetMembers(name).OfType<IMethodSymbol>())
+            {
+                if (candidate.Arity != arity) continue;
+                var signature = reference.DecodeMethodSignature(this, typeContext with { MethodParameters = [.. candidate.TypeParameters] });
+                if (!header.IsInstance && candidate.IsStatic && Matches(candidate, signature))
+                    return container.IsGenericType && owner.IsGenericType ? (IMethodSymbol)OnConstructed(container.Construct([.. owner.TypeArguments]), candidate) : candidate;
+                if (header.IsInstance && !declaration.MembersOnly && !candidate.IsStatic && Matches(candidate, signature))
+                    return container.IsGenericType && owner.IsGenericType ? (IMethodSymbol)OnConstructed(container.Construct([.. owner.TypeArguments]), candidate) : candidate;
+                // [ShadowInstance] static R Name(T @this, P1 p1, ...) stands for the instance method T.Name(P1, ...).
+                if (header.IsInstance && candidate.IsStatic && declaration.MembersOnly && candidate.Parameters.Length == signature.ParameterTypes.Length + 1
+                    && CodeGen.CoreLib.IsInstanceShadow(candidate) && SameType(candidate.Parameters[0].Type, definition)
+                    && Matches(candidate, signature, skipFirst: true))
+                    return candidate;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// CoreLib-internal members of Task / Task&lt;TResult&gt; that the framework's own CoreLib IL uses for its promise-style tasks (SemaphoreSlim's
+    /// TaskNode : Task&lt;bool&gt;). A csharpc task is the runtime's object and a TaskCompletionSource is its own task, so the task's internal
+    /// (state, options) constructors and its TrySetResult/TrySetCanceled are TaskCompletionSource(&lt;T&gt;)'s members of the same name and
+    /// signature, called on the task (a derived class's base-constructor call lays the object out over the runtime task,
+    /// ModuleCodeGen.TaskSources.cs). The completed-task constructor (bool canceled, TResult, options, token) is the corelib's
+    /// ColdTasks.Completed, whose result the newobj site takes as the new object.
+    /// </summary>
+    private IMethodSymbol? TaskInternalMember(INamedTypeSymbol owner, MemberReference reference, string name, int arity, SignatureHeader header)
+    {
+        if (arity != 0 || !header.IsInstance) return null;
+        var signature = reference.DecodeMethodSignature(this, new IlGenericContext([.. owner.TypeArguments], []));
+        if (name == ".ctor" && owner.TypeArguments is [var result] && signature.ParameterTypes is [{ Type.SpecialType: SpecialType.System_Boolean }, var value, { Type.Name: "TaskCreationOptions" }, { Type.Name: "CancellationToken" }]
+            && SameType(value.Type, result) && Compilation.GetTypeByMetadataName("CsharpcCoreLib.ColdTasks") is { } coldTasks
+            && coldTasks.GetMembers("Completed").OfType<IMethodSymbol>().FirstOrDefault(m => m.Arity == 1) is { } completed)
+            return completed.Construct(result);
+        var source = Compilation.GetTypeByMetadataName(owner.TypeArguments.IsEmpty ? "System.Threading.Tasks.TaskCompletionSource" : "System.Threading.Tasks.TaskCompletionSource`1");
+        if (source is null) return null;
+        var constructed = owner.TypeArguments.IsEmpty ? source : source.Construct([.. owner.TypeArguments]);
+        return constructed.GetMembers(name).OfType<IMethodSymbol>().FirstOrDefault(m => m.Arity == 0 && !m.IsStatic && Matches(m, signature));
+    }
+
+    private IFieldSymbol? ShadowedField(INamedTypeSymbol definition, string name)
+    {
+        if (definition.ContainingType is not null || definition.IsGenericType) return null;
+        var full = definition.ContainingNamespace is { IsGlobalNamespace: false } ns ? ns.ToDisplayString() + "." + definition.MetadataName : definition.MetadataName;
+        foreach (var declaration in CoreLibAssembly.ShadowsOf(Compilation))
+            if (declaration.Real == full && Compilation.GetTypeByMetadataName(declaration.Shadow) is { } container
+                && container.GetMembers(name).OfType<IFieldSymbol>().FirstOrDefault() is { } field)
+                return field;
+        return null;
+    }
+
+    private static int PeekGenericArity(BlobReader blob)
+    {
+        blob.ReadSignatureHeader();
+        return blob.ReadCompressedInteger();
+    }
+
+    private static bool Matches(IMethodSymbol candidate, MethodSignature<IlType> signature, bool skipFirst = false)
+    {
+        var offset = skipFirst ? 1 : 0;
+        if (candidate.Parameters.Length - offset != signature.ParameterTypes.Length) return false;
+        for (var i = 0; i < signature.ParameterTypes.Length; i++)
+        {
+            var p = candidate.Parameters[i + offset];
+            var s = signature.ParameterTypes[i];
+            if ((p.RefKind != RefKind.None) != s.IsByRef || !SameType(p.Type, s.Type)) return false;
+        }
+        var returnsByRef = candidate.RefKind != RefKind.None;
+        if (candidate.MethodKind == MethodKind.Constructor) return signature.ReturnType.Type.SpecialType == SpecialType.System_Void;
+        return returnsByRef == signature.ReturnType.IsByRef && SameType(candidate.ReturnType, signature.ReturnType.Type);
+    }
+
+    /// <summary>The member of a (possibly constructed) type that corresponds to a definition's member.</summary>
+    private static ISymbol OnConstructed(INamedTypeSymbol owner, ISymbol definitionMember)
+    {
+        // An inherited member found on a base: look it up on the corresponding constructed base type.
+        for (INamedTypeSymbol? t = owner; t is not null; t = t.BaseType)
+        {
+            if (!SymbolEqualityComparer.Default.Equals(t.OriginalDefinition, definitionMember.ContainingType.OriginalDefinition)) continue;
+            if (SymbolEqualityComparer.Default.Equals(t, t.OriginalDefinition)) return definitionMember;
+            var match = t.GetMembers(definitionMember.Name).FirstOrDefault(m => SymbolEqualityComparer.Default.Equals(m.OriginalDefinition, definitionMember.OriginalDefinition));
+            // A tuple type of more than seven elements wraps the first seven fields of ValueTuple`8 in its own symbols, which
+            // don't compare equal to the definition's; its field names are unique.
+            if (match is null && t.IsTupleType && definitionMember is IFieldSymbol)
+                match = t.GetMembers(definitionMember.Name).OfType<IFieldSymbol>().FirstOrDefault();
+            // ... and doesn't list ValueTuple's Rest field: it is the underlying type's.
+            match ??= t.TupleUnderlyingType?.GetMembers(definitionMember.Name).FirstOrDefault(m => SymbolEqualityComparer.Default.Equals(m.OriginalDefinition, definitionMember.OriginalDefinition));
+            return match ?? throw new IlException($"member '{definitionMember.Name}' of '{t}' not found");
+        }
+        return definitionMember;
+    }
+
+    /// <summary>Type identity as metadata sees it: no tuple names, dynamic is object, nint is IntPtr.</summary>
+    /// <summary>
+    /// A CoreLib type served from the framework's IL and its reference-pack twin (System.Numerics.BFloat16 and the slice's
+    /// CsharpcCoreLib.Upstream.System.Numerics.BFloat16): one type to the program, so a signature naming either matches the other (a corelib
+    /// contract member returning BFloat16, called by the slice's IL).
+    /// </summary>
+    private static bool SliceTwins(INamedTypeSymbol a, INamedTypeSymbol b)
+    {
+        if (a.Name != b.Name || (UpstreamSlice.Entries.Count == 0 && ImplementationTwin.Entries.Count == 0)) return false;
+        var (na, nb) = (FullMetadataName(a), FullMetadataName(b));
+        // A reference-pack type and the implementation's of the same name (System.Uri of System.Runtime and of System.Private.Uri).
+        if (na == nb && ImplementationTwin.Serves(na)) return true;
+        foreach (var (real, slice) in UpstreamSlice.Entries)
+            if ((real == na && slice == nb) || (real == nb && slice == na)) return true;
+        return false;
+    }
+
+    private static string FullMetadataName(INamedTypeSymbol t) =>
+        t.ContainingType is { } outer ? FullMetadataName(outer) + "+" + t.MetadataName
+        : t.ContainingNamespace is { IsGlobalNamespace: false } ns ? ns.ToDisplayString() + "." + t.MetadataName : t.MetadataName;
+
+    public static bool SameType(ITypeSymbol a, ITypeSymbol b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        if (a.TypeKind == TypeKind.Dynamic) return b.TypeKind == TypeKind.Dynamic || b.SpecialType == SpecialType.System_Object;
+        if (b.TypeKind == TypeKind.Dynamic) return a.SpecialType == SpecialType.System_Object;
+        switch (a)
+        {
+            case IArrayTypeSymbol aa:
+                return b is IArrayTypeSymbol ba && aa.Rank == ba.Rank && SameType(aa.ElementType, ba.ElementType);
+            case IPointerTypeSymbol ap:
+                return b is IPointerTypeSymbol bp && SameType(ap.PointedAtType, bp.PointedAtType);
+            case IFunctionPointerTypeSymbol:
+                return b is IFunctionPointerTypeSymbol;
+            case ITypeParameterSymbol:
+                return SymbolEqualityComparer.Default.Equals(a, b);
+            case INamedTypeSymbol an when b is INamedTypeSymbol bn:
+                if (an.SpecialType != SpecialType.None || bn.SpecialType != SpecialType.None) return an.SpecialType == bn.SpecialType;
+                if (!SymbolEqualityComparer.Default.Equals(an.OriginalDefinition, bn.OriginalDefinition) && !SliceTwins(an.OriginalDefinition, bn.OriginalDefinition)) return false;
+                if (an.ContainingType is { } ac && bn.ContainingType is { } bc && !SameType(ac, bc)) return false;
+                var at = an.TypeArguments;
+                var bt = bn.TypeArguments;
+                if (at.Length != bt.Length) return false;
+                for (var i = 0; i < at.Length; i++)
+                    if (!SameType(at[i], bt[i])) return false;
+                return true;
+            default:
+                return SymbolEqualityComparer.Default.Equals(a, b);
+        }
+    }
+
+    // ======================================================================================
+    // ISignatureTypeProvider: signatures -> Roslyn types
+    // ======================================================================================
+
+    public IlType GetPrimitiveType(PrimitiveTypeCode typeCode) => new(Compilation.GetSpecialType(typeCode switch
+    {
+        PrimitiveTypeCode.Boolean => SpecialType.System_Boolean,
+        PrimitiveTypeCode.Byte => SpecialType.System_Byte,
+        PrimitiveTypeCode.SByte => SpecialType.System_SByte,
+        PrimitiveTypeCode.Char => SpecialType.System_Char,
+        PrimitiveTypeCode.Int16 => SpecialType.System_Int16,
+        PrimitiveTypeCode.UInt16 => SpecialType.System_UInt16,
+        PrimitiveTypeCode.Int32 => SpecialType.System_Int32,
+        PrimitiveTypeCode.UInt32 => SpecialType.System_UInt32,
+        PrimitiveTypeCode.Int64 => SpecialType.System_Int64,
+        PrimitiveTypeCode.UInt64 => SpecialType.System_UInt64,
+        PrimitiveTypeCode.Single => SpecialType.System_Single,
+        PrimitiveTypeCode.Double => SpecialType.System_Double,
+        PrimitiveTypeCode.IntPtr => SpecialType.System_IntPtr,
+        PrimitiveTypeCode.UIntPtr => SpecialType.System_UIntPtr,
+        PrimitiveTypeCode.Object => SpecialType.System_Object,
+        PrimitiveTypeCode.String => SpecialType.System_String,
+        PrimitiveTypeCode.Void => SpecialType.System_Void,
+        PrimitiveTypeCode.TypedReference => SpecialType.System_TypedReference,
+        _ => throw new IlException($"primitive type {typeCode}"),
+    }));
+
+    public IlType GetTypeFromDefinition(MetadataReader reader, TypeDefinitionHandle handle, byte rawTypeKind) =>
+        ResolveType(handle, default);
+
+    public IlType GetTypeFromReference(MetadataReader reader, TypeReferenceHandle handle, byte rawTypeKind) =>
+        new(ResolveTypeReference(handle));
+
+    public IlType GetTypeFromSpecification(MetadataReader reader, IlGenericContext genericContext, TypeSpecificationHandle handle, byte rawTypeKind) =>
+        reader.GetTypeSpecification(handle).DecodeSignature(this, genericContext);
+
+    public IlType GetSZArrayType(IlType elementType) => new(Compilation.CreateArrayTypeSymbol(NoByRef(elementType)));
+
+    public IlType GetArrayType(IlType elementType, ArrayShape shape) => new(Compilation.CreateArrayTypeSymbol(NoByRef(elementType), shape.Rank));
+
+    public IlType GetByReferenceType(IlType elementType) => elementType with { IsByRef = true };
+
+    public IlType GetPointerType(IlType elementType) => new(Compilation.CreatePointerTypeSymbol(NoByRef(elementType)));
+
+    public IlType GetPinnedType(IlType elementType) => elementType with { IsPinned = true };
+
+    public IlType GetModifiedType(IlType modifier, IlType unmodifiedType, bool isRequired) => unmodifiedType;
+
+    public IlType GetGenericInstantiation(IlType genericType, ImmutableArray<IlType> typeArguments) =>
+        new(Construct((INamedTypeSymbol)genericType.Type, [.. typeArguments.Select(NoByRef)]));
+
+    public IlType GetGenericTypeParameter(IlGenericContext genericContext, int index) =>
+        index < genericContext.TypeParameters.Length ? new(genericContext.TypeParameters[index])
+            : throw new IlException($"type parameter !{index} out of range");
+
+    public IlType GetGenericMethodParameter(IlGenericContext genericContext, int index) =>
+        index < genericContext.MethodParameters.Length ? new(genericContext.MethodParameters[index])
+            : throw new IlException($"method type parameter !!{index} out of range");
+
+    public IlType GetFunctionPointerType(MethodSignature<IlType> signature) =>
+        new(Compilation.CreateFunctionPointerTypeSymbol(
+            signature.ReturnType.Type, signature.ReturnType.IsByRef ? RefKind.Ref : RefKind.None,
+            [.. signature.ParameterTypes.Select(p => p.Type)], [.. signature.ParameterTypes.Select(p => p.IsByRef ? RefKind.Ref : RefKind.None)],
+            signature.Header.CallingConvention, []));
+
+    private static ITypeSymbol NoByRef(IlType type) =>
+        type.IsByRef ? throw new IlException($"by-ref type '{type}' used as a type argument or element") : type.Type;
+
+    /// <summary>
+    /// Metadata instantiates a nested generic with all type arguments at once (Outer`1/Inner`1&lt;A, B&gt;);
+    /// Roslyn constructs each level of the containing chain with its own arguments.
+    /// </summary>
+    private static INamedTypeSymbol Construct(INamedTypeSymbol definition, ITypeSymbol[] arguments)
+    {
+        var chain = new List<INamedTypeSymbol>();
+        for (var t = definition.OriginalDefinition; t is not null; t = t.ContainingType) chain.Add(t);
+        chain.Reverse();
+        if (chain.Sum(t => t.Arity) != arguments.Length)
+            throw new IlException($"'{definition}' instantiated with {arguments.Length} type argument(s)");
+        INamedTypeSymbol? current = null;
+        var next = 0;
+        foreach (var level in chain)
+        {
+            var levelDefinition = current is null ? level : current.GetTypeMembers(level.Name, level.Arity).First();
+            current = level.Arity == 0 ? levelDefinition : levelDefinition.Construct(arguments[next..(next + level.Arity)]);
+            next += level.Arity;
+        }
+        return current!;
+    }
+
+    /// <summary>Local variable types of a body (by-ref / pinned shapes kept).</summary>
+    public ImmutableArray<IlType> DecodeLocals(MethodBodyBlock body, IlGenericContext context) =>
+        body.LocalSignature.IsNil ? [] : Reader.GetStandaloneSignature(body.LocalSignature).DecodeLocalSignature(this, context);
+
+    /// <summary>The signature of a `calli` (a StandAloneSig token).</summary>
+    public MethodSignature<IlType> DecodeCallSiteSignature(int token, IlGenericContext context) =>
+        Reader.GetStandaloneSignature((StandaloneSignatureHandle)MetadataTokens.EntityHandle(token)).DecodeMethodSignature(this, context);
+
+    /// <summary>The definition's own type attributes (layout kind, beforefieldinit, ...).</summary>
+    public TypeAttributes AttributesOf(INamedTypeSymbol type) => TypeDefinitionOf(type).Attributes;
+}

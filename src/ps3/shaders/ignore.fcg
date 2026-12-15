@@ -1,0 +1,31 @@
+// Cuphead/SpriteBlendDynamic/ScreenIgnoreColor (Esther Winchester's cactus flash): a texel whose hue,
+// saturation and value point within a threshold of one of three reference colours', or (with _IncludeBlacks)
+// darker than _BlackThreshold in all three channels, is drawn as it is; the rest screened with the colour by
+// _Amount, alpha the texel's times the colour's. A grey texel has no hue. No branches.
+float3 unit_ref(float2 xy) { return float3(xy, sqrt(max(0.0, 1.0 - dot(xy, xy)))); }
+
+void main(
+    float4 v_color : COLOR0,
+    float2 v_uv : TEXCOORD0,
+    float4 v_blend : TEXCOORD1,
+    float4 p0 : TEXCOORD2,
+    float4 p1 : TEXCOORD3,
+    float4 p2 : TEXCOORD4,
+    uniform sampler2D tex : TEXUNIT0,
+    out float4 o_color : COLOR)
+{
+    float4 t = tex2D(tex, v_uv);
+    float4 c = v_color * v_blend;
+    float4 p = lerp(float4(t.b, t.g, -1.0, 2.0 / 3.0), float4(t.g, t.b, 0.0, -1.0 / 3.0), step(t.b, t.g));
+    float4 q = lerp(float4(p.x, p.y, p.w, t.r), float4(t.r, p.y, p.z, p.x), step(p.x, t.r));
+    float d = q.x - min(q.w, q.y);
+    float3 h = float3(abs(q.z + (q.w - q.y) / (6.0 * max(d, 1e-6))), d / max(q.x, 1e-6), q.x);
+    float3 n = h * rsqrt(max(dot(h, h), 1e-12));
+    float hue = max(max(1.0 - step(dot(n, unit_ref(p0.xy)), p1.z), 1.0 - step(dot(n, unit_ref(p0.zw)), p1.w)),
+                    1.0 - step(dot(n, unit_ref(p1.xy)), p2.x));
+    float keep = max(hue * step(1e-6, d), 1.0 - step(p2.y, max(max(t.r, t.g), t.b)));
+    float3 s = 1.0 - (1.0 - c.rgb) * (1.0 - t.rgb);
+    float a = t.a * c.a;
+    float4 screened = float4(lerp(t.rgb, s, p2.z) * a, a);
+    o_color = lerp(screened, float4(t.rgb * t.a, t.a), keep);
+}

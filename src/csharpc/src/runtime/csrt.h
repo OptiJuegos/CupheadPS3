@@ -1,0 +1,722 @@
+// csrt — the csharpc bootstrap runtime.
+//
+// This is deliberately tiny: just enough runtime for the spike's subset of C#. The long-term plan
+// (docs/04-runtime.md) is for most of this to be replaced by a corelib written in C# and compiled
+// by csharpc itself, the way Rust's core/alloc/std or NativeAOT's System.Private.CoreLib work.
+//
+// Object layout contract with the compiler (see docs/03-lowering.md):
+//
+//   object : { const csrt_MethodTable* mt; fields... }
+//   string : { const csrt_MethodTable* mt; int32_t length; uint16_t chars[length]; }   // UTF-16
+//   T[]    : { const csrt_MethodTable* mt; int64_t length; T data[length]; }           // data @ 16
+#ifndef CSRT_H
+#define CSRT_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+// Method-table tails use 32-bit effective addresses on the PS3 PPU. GCC cannot express a
+// function-pointer-to-uint32 static initializer as a C constant, so the static tables leave a
+// distinct sentinel in each slot and CSRT_MTE_SLOT_RELOC installs an R_PPC64_ADDR32 relocation
+// against the function descriptor in .opd. Dynamic tables use CSRT_VTABLE_SLOT_VALUE instead.
+#if defined(CSHARPC_TARGET_PS3)
+typedef uint32_t csrt_VTableSlot;
+#define CSRT_MTE_SECTION __attribute__((section(".data.rel.ro")))
+#define CSRT_VTABLE_SLOT_INIT(function, index) (UINT32_C(0xEA320000) + (uint32_t)(index))
+#define CSRT_VTABLE_SLOT_VALUE(function) ((uint32_t)(uintptr_t)(void*)(function))
+#define CSRT_MTE_KEEP_FUNCTION(function) __typeof__(function) function __attribute__((used))
+#define CSRT_MTE_SLOT_RELOC(table, offset, function) \
+    __asm__(".pushsection .data.rel.ro,\"aw\",@progbits\n" \
+            ".reloc " #table "+" #offset ", R_PPC64_ADDR32, " #function "\n" \
+            ".popsection\n"); \
+    CSRT_MTE_KEEP_FUNCTION(function)
+#define CSRT_MTE_SLOT_RELOC3(table, fn0, fn1, fn2) \
+    __asm__(".pushsection .data.rel.ro,\"aw\",@progbits\n" \
+            ".reloc " #table "+40, R_PPC64_ADDR32, " #fn0 "\n" \
+            ".reloc " #table "+44, R_PPC64_ADDR32, " #fn1 "\n" \
+            ".reloc " #table "+48, R_PPC64_ADDR32, " #fn2 "\n" \
+            ".popsection\n"); \
+    CSRT_MTE_KEEP_FUNCTION(fn0); \
+    CSRT_MTE_KEEP_FUNCTION(fn1); \
+    CSRT_MTE_KEEP_FUNCTION(fn2)
+#define CSRT_MTE_SLOT_RELOC4(table, fn0, fn1, fn2, fn3) \
+    __asm__(".pushsection .data.rel.ro,\"aw\",@progbits\n" \
+            ".reloc " #table "+40, R_PPC64_ADDR32, " #fn0 "\n" \
+            ".reloc " #table "+44, R_PPC64_ADDR32, " #fn1 "\n" \
+            ".reloc " #table "+48, R_PPC64_ADDR32, " #fn2 "\n" \
+            ".reloc " #table "+52, R_PPC64_ADDR32, " #fn3 "\n" \
+            ".popsection\n"); \
+    CSRT_MTE_KEEP_FUNCTION(fn0); \
+    CSRT_MTE_KEEP_FUNCTION(fn1); \
+    CSRT_MTE_KEEP_FUNCTION(fn2); \
+    CSRT_MTE_KEEP_FUNCTION(fn3)
+#define CSRT_MTE_SLOT_RELOC5(table, fn0, fn1, fn2, fn3, fn4) \
+    __asm__(".pushsection .data.rel.ro,\"aw\",@progbits\n" \
+            ".reloc " #table "+40, R_PPC64_ADDR32, " #fn0 "\n" \
+            ".reloc " #table "+44, R_PPC64_ADDR32, " #fn1 "\n" \
+            ".reloc " #table "+48, R_PPC64_ADDR32, " #fn2 "\n" \
+            ".reloc " #table "+52, R_PPC64_ADDR32, " #fn3 "\n" \
+            ".reloc " #table "+56, R_PPC64_ADDR32, " #fn4 "\n" \
+            ".popsection\n"); \
+    CSRT_MTE_KEEP_FUNCTION(fn0); \
+    CSRT_MTE_KEEP_FUNCTION(fn1); \
+    CSRT_MTE_KEEP_FUNCTION(fn2); \
+    CSRT_MTE_KEEP_FUNCTION(fn3); \
+    CSRT_MTE_KEEP_FUNCTION(fn4)
+#else
+typedef void* csrt_VTableSlot;
+#define CSRT_MTE_SECTION
+#define CSRT_VTABLE_SLOT_INIT(function, index) ((void*)(function))
+#define CSRT_VTABLE_SLOT_VALUE(function) ((void*)(function))
+#define CSRT_MTE_KEEP_FUNCTION(function)
+#define CSRT_MTE_SLOT_RELOC(table, offset, function) _Static_assert(1, "host MTE slots use native pointers")
+#define CSRT_MTE_SLOT_RELOC3(table, fn0, fn1, fn2) _Static_assert(1, "host MTE slots use native pointers")
+#define CSRT_MTE_SLOT_RELOC4(table, fn0, fn1, fn2, fn3) _Static_assert(1, "host MTE slots use native pointers")
+#define CSRT_MTE_SLOT_RELOC5(table, fn0, fn1, fn2, fn3, fn4) _Static_assert(1, "host MTE slots use native pointers")
+#endif
+
+// The runtime's thread-locals: local-exec (a direct thread-pointer-relative access) in an executable, which is where csrt is
+// normally linked; a shared library (NativeLib=Shared, docs/04-runtime.md "Native hosting") is built with
+// -DCSRT_TLS_MODEL="global-dynamic", the model that works however the library is loaded (dlopen included).
+#ifndef CSRT_TLS_MODEL
+#define CSRT_TLS_MODEL "local-exec"
+#endif
+
+// Environment.NewLine of the target: .NET puts it in Console.WriteLine, StringBuilder.AppendLine and
+// multi-line exception messages.
+#ifdef _WIN32
+#define CSRT_NEWLINE "\r\n"
+#else
+#define CSRT_NEWLINE "\n"
+#endif
+
+// Functions that throw a managed exception. Where exceptions unwind they never return; on wasm32
+// there is no unwinder: throwing records the pending exception and returns, and csharpc's
+// ExceptionLowering (src/Csharpc/Wasm) makes every caller test for it (docs/adr/0011-wasm32.md).
+#ifdef __wasm__
+#define CSRT_THROWS
+#else
+#define CSRT_THROWS _Noreturn
+#endif
+
+/// An unhandled exception was reported: end the process like .NET (SIGABRT on Unix, exit code
+/// 0xE0434352 on Windows).
+_Noreturn void csrt_fail_unhandled(void);
+
+typedef struct csrt_MethodTable csrt_MethodTable;
+
+// Interface map entry: for each interface a class implements (including inherited ones), the
+// interface's identity method table and a table of implementation function pointers in the
+// interface's member order. Interface calls look the table up with csrt_interface_slots.
+typedef struct {
+    const csrt_MethodTable* interface_type;
+    void* const* slots;
+} csrt_InterfaceMapEntry;
+
+enum { CSRT_MT_ABSTRACT = 1, CSRT_MT_INTERFACE = 2, CSRT_MT_ITERATOR = 4 /* src/runtime/async.c */,
+       CSRT_MT_NO_REFERENCES = 8 /* instances hold no heap references: the GC never scans them */,
+       CSRT_MT_DISPOSABLE = 16 /* runtime-implemented IDisposable whose Dispose() is a no-op (wait handles, CTS) */,
+       CSRT_MT_MDARRAY = 32 /* rectangular array ("System.Int32[,]"): interfaces dispatch like the untyped array tables */,
+       CSRT_MT_VALUE_TYPE = 64 /* a boxed value type (`is System.ValueType`) */,
+       CSRT_MT_ENUM = 128 /* a boxed enum (`is System.Enum`) */,
+       CSRT_MT_DISPOSE_SLOT = 256 /* with CSRT_MT_DISPOSABLE: vtable slot 3 is its IDisposable.Dispose */,
+       CSRT_MT_REFERENCE_ELEMENTS = 512 /* an array type whose elements are references (array covariance) */,
+       CSRT_MT_DELEGATE = 1024 /* a delegate type (`is System.Delegate`) */,
+       CSRT_MT_PRIMITIVE = 2048 /* a boxed primitive; with CSRT_MT_ENUM: `reserved` is the (underlying) CorElementType */,
+       CSRT_MT_SYNTHESIZED_INTERFACE = 1 << 16 /* made by csrt from a lazy interface record (type.c) */,
+       CSRT_MT_BYREF = 1 << 18 /* a by-ref type ("System.Int32&"), made by csrt for reflection (type.c): no instances */,
+       CSRT_MT_SYNTHESIZED_ARRAY = 1 << 19 /* an array type made by csrt for reflection (type.c): SynthesizedArray */,
+       CSRT_MT_TRACKED_REFERENCE = 1 << 17 /* [ObjectiveCTrackedType] (inherited) and a finalizer: ObjectiveCMarshal tracking (gc.c) */ };
+// Array types of integers and enums: the ECMA-335 reduced element type (4 bits: 1 int8, 2 int16, 3 int32,
+// 4 int64, 5 native int), so int[] and uint[] (and an enum's array) are cast-compatible like in the CLR.
+#define CSRT_MT_ELEMENT_CLASS_SHIFT 12
+// The top 12 bits: the type's reference map, 1-based in csrt_gc_ref_maps (0: none). An instance's map lists the
+// offsets of its references; an array of structs' map, those inside one element (docs/adr/0027).
+#define CSRT_MT_REF_MAP_SHIFT 20
+
+struct csrt_MethodTable {
+    const csrt_MethodTable* base;   // null for System.Object and interfaces
+    const char* name;               // fully qualified type name, UTF-8
+    uint32_t instance_size;         // bytes, including the header (CSRT_MT_MDARRAY: element size)
+    uint32_t flags;                 // CSRT_MT_*
+    const csrt_InterfaceMapEntry* interfaces;  // all implemented interfaces (flattened)
+    uint32_t interface_count;
+    uint32_t reserved;              // CSRT_MT_MDARRAY: the rank; a one-dimensional array type: its element size
+    // csrt_VTableSlot vtable[] follows — the compiler emits it as part of the same global.
+};
+
+// Read a method-table entry as a native pointer. On PS3 the uint32 EA is always zero-extended;
+// on other targets the slot remains a native pointer.
+static inline void* csrt_vtable_entry(const csrt_MethodTable* mt, uint32_t slot) {
+#if defined(CSHARPC_TARGET_PS3)
+    return (void*)(uintptr_t)((const csrt_VTableSlot*)(mt + 1))[slot];
+#else
+    return ((void* const*)(mt + 1))[slot];
+#endif
+}
+
+typedef struct { const csrt_MethodTable* mt; } csrt_Object;
+typedef struct { const csrt_MethodTable* mt; int32_t length; uint16_t chars[]; } csrt_String;
+typedef struct { const csrt_MethodTable* mt; int64_t length; uint8_t data[]; } csrt_Array;
+// Rectangular arrays (T[,]...): the total element count where csrt_Array has its length, then one
+// length per dimension, then the row-major data (FunctionCodeGen.MultiDim.cs).
+typedef struct { const csrt_MethodTable* mt; int64_t length; int64_t lengths[]; } csrt_MdArray;
+int32_t csrt_array_rank(void* array);                               // Array.Rank of an `Array`
+int64_t csrt_array_dimension_length(void* array, int32_t dimension); // Array.GetLength(d) of an `Array`
+void* csrt_array_data(void* array);                                 // the first element of an `Array` of any rank
+
+// Every method table is followed by its vtable. Slots 0..2 are System.Object's virtuals.
+enum { CSRT_SLOT_TO_STRING = 0, CSRT_SLOT_EQUALS = 1, CSRT_SLOT_GET_HASH_CODE = 2 };
+typedef struct { csrt_MethodTable header; csrt_VTableSlot vtable[3]; } csrt_BuiltinMethodTable;
+
+extern const csrt_BuiltinMethodTable csrt_Object_MT;
+extern const csrt_BuiltinMethodTable csrt_String_MT;
+extern const csrt_BuiltinMethodTable csrt_Task_MT;  // async.c; Task<T> tables derive from it
+// Array method tables (per element type, ModuleCodeGen.Bcl.cs; synthesized ones, type.c; the untagged
+// tables below) end with the element type's method table, the one its instances carry, for array covariance
+// (stelem.ref's store check, ldelema's exact-type check, casts between array types). NULL: a value type, or
+// a reference type whose instances csharpc can't identify by one method table (no check: never throws).
+typedef struct { csrt_MethodTable header; csrt_VTableSlot vtable[3]; const csrt_MethodTable* element; } csrt_ArrayMethodTable;
+#if defined(CSHARPC_TARGET_PS3)
+_Static_assert(sizeof(void*) == 8, "PS3 MTE compaction requires LP64 PPU pointers");
+_Static_assert(sizeof(csrt_MethodTable) == 40, "PS3 method-table header ABI changed");
+_Static_assert(sizeof(csrt_VTableSlot) == 4, "PS3 method-table slots must be 32-bit EAs");
+_Static_assert(offsetof(csrt_BuiltinMethodTable, vtable) == 40, "PS3 builtin MTE tail offset changed");
+_Static_assert(sizeof(csrt_BuiltinMethodTable) == 56, "PS3 builtin MTE layout changed");
+_Static_assert(offsetof(csrt_ArrayMethodTable, vtable) == 40, "PS3 array MTE tail offset changed");
+_Static_assert(offsetof(csrt_ArrayMethodTable, element) == 56, "PS3 array element method-table offset changed");
+_Static_assert(sizeof(csrt_ArrayMethodTable) == 64, "PS3 array method-table layout changed");
+#endif
+extern const csrt_ArrayMethodTable csrt_Array_MT;
+extern const csrt_ArrayMethodTable csrt_PrimitiveArray_MT;  // arrays of non-references: never scanned by the GC
+// Never instantiated: type-test targets. Boxed value types keep csrt_Object_MT as their base; `is ValueType`
+// / `is Enum` test CSRT_MT_VALUE_TYPE / CSRT_MT_ENUM instead (csrt_isinst_class).
+extern const csrt_BuiltinMethodTable csrt_ValueType_MT;
+extern const csrt_BuiltinMethodTable csrt_Enum_MT;
+extern const csrt_BuiltinMethodTable csrt_Delegate_MT;            // a failed cast to Delegate (CSRT_MT_DELEGATE)
+extern const csrt_BuiltinMethodTable csrt_MulticastDelegate_MT;
+
+// Lifecycle -------------------------------------------------------------------------------
+void csrt_init(int argc, char** argv);
+void csrt_init_hosted(int argc, char** argv);  // NativeLib / --splitinit: the host owns stdio (csrt.c, "Hosted runtime")
+void csrt_init_once(int32_t* state, void (*body)(int, char**), int argc, char** argv);
+void csrt_shutdown(void);
+void csrt_shutdown_hosted(void);  // the end of __managed__Main: the host's main goes on (csrt.c)
+void csrt_set_args(int argc, char** argv);
+csrt_Array* csrt_get_args(void);
+
+// Allocation (conservative mark-sweep GC in gc.c — see docs/adr/0004-memory-management.md) --
+void* csrt_alloc(const csrt_MethodTable* mt, int64_t size);
+csrt_Array* csrt_new_array(int64_t element_size, int64_t length);
+csrt_Array* csrt_new_array_primitive(int64_t element_size, int64_t length);   // element type holds no references
+void* csrt_object_memberwise_clone(void* obj);
+_Noreturn void csrt_fail_fast(const uint16_t* message);
+_Noreturn void csrt_pruned_virtual(void);
+// The execution-context flow (threads.c): one GC object per logical flow, captured when a thread starts,
+// a work item is queued or an await registers its continuation, and current while that code runs.
+// The corelib keeps the current cultures in it (.NET flows them through an AsyncLocal).
+extern _Thread_local __attribute__((tls_model(CSRT_TLS_MODEL))) void* csrt_tl_flow;
+void* csrt_flow_get(void);
+void csrt_flow_set(void* flow);
+void* csrt_flow_capture(void);   // the flow work queued now carries: none while ExecutionContext.SuppressFlow is in effect
+void* csrt_alloc_noclear(const csrt_MethodTable* mt, int64_t size);           // caller initializes every byte it reads
+csrt_Array* csrt_new_array_primitive_noclear(int64_t element_size, int64_t length);
+csrt_Array* csrt_span_to_array_primitive(const void* data, int32_t length, int64_t element_size);
+void* csrt_byte_pool_take(int32_t bucket);
+void csrt_byte_pool_put(int32_t bucket, void* array);
+// Integer formatting into a caller buffer ending at `end`; returns the first character written.
+char* csrt_itoa_u64(uint64_t value, char* end);
+char* csrt_itoa_i64(int64_t value, char* end);
+void csrt_gc_collect(void);           // System.GC.Collect()
+int64_t csrt_gc_total_memory(void);  // System.GC.GetTotalMemory(bool)
+#if defined(CSRT_GC_NURSERY_DEFAULT)
+// Heap reference store + card dirty (codegen write barrier; see gc.c / ADR 0004).
+void csrt_gc_write(void** slot, void* value);
+void csrt_gc_cards_dirty(void* start, size_t n);
+void csrt_gc_remember(void* obj);  // scanned by every minor collection while it lives (coroutine frames)
+// The runtime's own stores of a heap reference into a heap object go through these, so the nursery
+// sees old-to-young edges the C code creates. A store into the object the same code just allocated,
+// with no allocation in between, would be safe without (gc.c dirties chunks it hands out as old);
+// the barrier is used anyway. Moves within one object (sorts, swaps) need none: the object is
+// already dirty if it holds a young reference. Without the nursery these are plain stores.
+#define CSRT_STORE_REF(lvalue, value) csrt_gc_write((void**)&(lvalue), (void*)(value))
+#define CSRT_DIRTY(start, bytes) csrt_gc_cards_dirty((void*)(start), (size_t)(bytes))
+#elif defined(CSRT_GC_CONCURRENT)
+// Concurrent marking (--gc-concurrent, docs/adr/0020-concurrent-marking.md): while a cycle marks, a
+// reference stored into the heap is logged for the marker (an incremental-update barrier); a range
+// copied into the heap is logged for rescanning. Outside a cycle the barrier is the flag test.
+extern volatile uint8_t csrt_gc_marking;
+void csrt_gc_remember(void* obj);  // coroutine frames: rescanned by every remark while they live
+void csrt_gc_frame_enter(void* frame);  // a coroutine frame starts running (gc.c, concurrent marking)
+void csrt_gc_frame_exit(void* frame);   // ...and suspends or finishes
+void csrt_gc_log(void* value);
+void csrt_gc_log_range(void* start, size_t bytes);
+#define CSRT_STORE_REF(lvalue, value) \
+    ((void)(csrt_gc_marking ? csrt_gc_log((void*)(value)) : (void)0), (void)((lvalue) = (value)))
+#define CSRT_DIRTY(start, bytes) \
+    ((void)(csrt_gc_marking ? csrt_gc_log_range((void*)(start), (size_t)(bytes)) : (void)0))
+#else
+#define CSRT_STORE_REF(lvalue, value) ((void)((lvalue) = (value)))
+#define CSRT_DIRTY(start, bytes) ((void)0)
+#endif
+// Weak references and ephemerons (gc.c; corelib/WeakReferences.cs). Handles are slot index + 1.
+intptr_t csrt_weak_alloc(void* target, void* value, void* owner, int32_t ephemeron);
+void* csrt_weak_target(intptr_t handle);
+void* csrt_weak_value(intptr_t handle);
+void csrt_weak_set(intptr_t handle, void* target, void* value);
+void csrt_weak_free(intptr_t handle);
+
+// Exceptions (eh.c) -----------------------------------------------------------------------------
+// Exception objects: { mt, String* message, Exception* inner, String* paramName, String* actualValue,
+// int32[] trace, inners, token, hresult, eh_clause, eh_frame, data, remote_trace }. Throwing raises an Itanium-ABI unwind (_Unwind_RaiseException) handled by
+// csrt_personality; see eh.c. Mirrored by ModuleCodeGen.GetLibraryExceptionLayout.
+typedef struct csrt_Exception {
+    const csrt_MethodTable* mt;
+    csrt_String* message;
+    struct csrt_Exception* inner;
+    csrt_String* param_name;
+    csrt_String* actual_value;  // ArgumentOutOfRangeException(paramName, actualValue, message), formatted
+    csrt_Array* trace;          // stack-trace frames recorded while thrown (eh.c, "Stack traces"); null: none
+    csrt_Array* inners;         // AggregateException: InnerExceptions (exception pointers); null otherwise
+    void* token;                // OperationCanceledException.CancellationToken (its source; null: None)
+    int32_t hresult;            // HResult when set (constructor argument, the HResult setter); 0: the type's default
+    // The first pass's verdict while the exception propagates (eh.c, "Exception filters"): the `when`
+    // clause that accepted it and its frame record, CSRT_EH_SEARCHED, or null (no filter has run).
+    const void* eh_clause;
+    void* eh_frame;
+    void* data;                 // TaskCanceledException.Task (the canceled task); null otherwise
+    csrt_String* remote_trace;  // ExceptionDispatchInfo.SetRemoteStackTrace's text, which StackTrace starts with; null: none
+} csrt_Exception;
+typedef struct { csrt_MethodTable header; csrt_VTableSlot vtable[4]; } csrt_ExceptionMethodTable;
+#if defined(CSHARPC_TARGET_PS3)
+_Static_assert(offsetof(csrt_ExceptionMethodTable, vtable) == 40, "PS3 exception MTE tail offset changed");
+_Static_assert(sizeof(csrt_ExceptionMethodTable) == 56, "PS3 exception MTE layout changed");
+#endif
+enum { CSRT_SLOT_GET_MESSAGE = 3 };
+
+CSRT_THROWS void csrt_throw_object(void* exception);
+int32_t csrt_exception_get_hresult(void* exception);
+void csrt_exception_set_token(void* exception, void* token);
+void* csrt_exception_get_token(void* exception);
+void csrt_exception_set_hresult(void* exception, int32_t hresult);
+int32_t csrt_exception_set_remote_trace(void* exception, csrt_String* text);
+CSRT_THROWS void csrt_rethrow(void* exception);
+CSRT_THROWS void csrt_propagate(void* exception);
+// Exception filters (eh.c): the records of the try regions whose `when` clauses run in the first pass.
+typedef struct csrt_EhFrame csrt_EhFrame;
+void csrt_eh_push(csrt_EhFrame* frame);
+void csrt_eh_enter(csrt_EhFrame* frame);
+void csrt_eh_pop(csrt_EhFrame* frame);
+int32_t csrt_eh_selected(void* exception, csrt_EhFrame* frame, const void* clause);
+// Stack traces (docs/adr/0012-stack-traces.md): compiler-emitted site tables, registered by main.
+void csrt_trace_init(const void* tables);
+void csrt_trace_frame(void* unwind_exception, const void* site);   // wasm32 only
+void csrt_trace_finally(void* unwind_exception, const void* site, const void* parent);
+void csrt_trace_new_stack(void* exception);
+void csrt_trace_await(void* exception, int32_t depth);
+int32_t csrt_trace_depth(void* exception);
+void csrt_trace_preset(void* exception, const void* const* sites, int32_t count);
+void csrt_trace_append_library(void* exception, const void* const* sites, int32_t count);
+csrt_String* csrt_exception_get_stack_trace(void* exception);
+void* csrt_exception_capture_trace(void* exception);
+CSRT_THROWS void csrt_exception_throw_captured(void* exception, void* captured);
+CSRT_THROWS void csrt_throw(const csrt_MethodTable* exception_type, csrt_String* message);  // by type name
+void* csrt_begin_catch(void* unwind_exception);
+void csrt_exception_init(void* exception, csrt_String* message, void* inner, csrt_String* param_name);
+void csrt_exception_set_actual_value(void* exception, csrt_String* actual_value);
+csrt_String* csrt_object_disposed_message(csrt_String* message, csrt_String* object_name);
+csrt_String* csrt_exception_get_message(void* exception);
+csrt_String* csrt_exception_to_string(void* exception);
+_Noreturn void csrt_unhandled_exception(void* exception);
+/// Calls fn(arg); the exception that escapes it (finally blocks run), or NULL (eh.c).
+void* csrt_trap_call(void (*fn)(void*), void* arg);
+/// Finalizers (gc.c): an object of a class with a finalizer is allocated with csrt_alloc_finalizable, `fn` runs its
+/// finalizers; GC.SuppressFinalize, GC.ReRegisterForFinalize and GC.WaitForPendingFinalizers.
+void* csrt_alloc_finalizable(const csrt_MethodTable* mt, int64_t size, void (*fn)(void*));
+void csrt_gc_suppress_finalize(void* obj);
+void csrt_gc_reregister_finalizer(void* obj);
+void csrt_gc_wait_for_pending_finalizers(void);
+void* csrt_aggregate_exception_new(void** inners, int64_t count);
+void csrt_exception_set_inners(void* exception, csrt_Array* inners);
+int32_t csrt_exception_inner_count(void* exception);
+void* csrt_exception_inner_at(void* exception, int32_t index);
+void* csrt_task_canceled_exception_new(void);
+void* csrt_task_canceled_exception_for(void* task);  // TaskCanceledException(Task): Task and its token
+bool csrt_is_operation_canceled(void* exception);
+void* csrt_operation_canceled_exception_new(void* token);
+void* csrt_object_disposed_exception_new(const char* message); // ObjectDisposedException(null, message)
+CSRT_THROWS void csrt_throw_invalid_cast_from(const csrt_MethodTable* from, const csrt_MethodTable* to);
+csrt_String* csrt_string_from_utf8(const char* text);
+csrt_String* csrt_string_from_utf8_n(const char* text, size_t n);  // validating; ill-formed -> U+FFFD
+void csrt_stderr_write_string(csrt_String* s);
+csrt_String* csrt_object_type_name(void* obj, bool full);  // obj.GetType().Name / FullName
+CSRT_THROWS void csrt_throw_null_reference(void);
+CSRT_THROWS void csrt_throw_index_out_of_range(void);
+CSRT_THROWS void csrt_throw_rank_out_of_range(void);
+CSRT_THROWS void csrt_throw_divide_by_zero(void);
+CSRT_THROWS void csrt_throw_overflow(void);
+// A method csharpc could not compile was called (IL front-end, docs/adr/0010-il-frontend.md): the
+// compiler reported it as a warning; reaching it at run time ends the program with that message.
+_Noreturn void csrt_unsupported_method(const char* message);
+CSRT_THROWS void csrt_throw_negate_overflow(void);
+CSRT_THROWS void csrt_throw_out_of_memory(const char* message);  // NULL: "Insufficient memory to continue..."
+
+// CLR size limits (Array.MaxLength, string length): checked *before* any size arithmetic so a
+// huge request can never wrap into an undersized allocation.
+#define CSRT_MAX_ARRAY_LENGTH 0x7FFFFFC7LL
+#define CSRT_MAX_STRING_LENGTH 0x3FFFFFDFLL
+csrt_String* csrt_string_alloc_checked(int64_t length);  // uninitialized chars; OOM above the limit
+csrt_String* csrt_string_alloc_zeroed(int64_t length);   // zero-filled; OOM above the limit
+CSRT_THROWS void csrt_throw_invalid_cast(void);
+CSRT_THROWS void csrt_throw_array_type_mismatch(void);  // "Attempted to access an element as a type incompatible with the array."
+CSRT_THROWS void csrt_throw_array_copy_mismatch(void);  // Array.Copy's "Source array type cannot be assigned to destination array type."
+CSRT_THROWS void csrt_throw_invalid_cast_copy(void);    // Array.Copy's "At least one element in the source array could not be cast down to the destination array type."
+
+// Type metadata (System.Type reflection, src/runtime/type.c; emitted by ModuleCodeGen.TypeInfo.cs) ---
+// Generated at compile time, only for programs that use a Type member needing it: one entry per
+// method table the program has (plus the types those entries refer to). Runtime functions receive
+// the table as an argument, so programs that never ask pay nothing.
+enum {
+    CSRT_TI_CLASS = 1 << 0, CSRT_TI_VALUE_TYPE = 1 << 1, CSRT_TI_ENUM = 1 << 2, CSRT_TI_ARRAY = 1 << 3,
+    CSRT_TI_PRIMITIVE = 1 << 4, CSRT_TI_ABSTRACT = 1 << 5, CSRT_TI_SEALED = 1 << 6, CSRT_TI_INTERFACE = 1 << 7,
+    CSRT_TI_PUBLIC = 1 << 8, CSRT_TI_NOT_PUBLIC = 1 << 9, CSRT_TI_NESTED = 1 << 10, CSRT_TI_NESTED_PUBLIC = 1 << 11,
+    CSRT_TI_NESTED_PRIVATE = 1 << 12, CSRT_TI_NESTED_ASSEMBLY = 1 << 13, CSRT_TI_NESTED_FAMILY = 1 << 14,
+    CSRT_TI_NESTED_FAM_OR_ASSEM = 1 << 15, CSRT_TI_NESTED_FAM_AND_ASSEM = 1 << 16, CSRT_TI_VISIBLE = 1 << 17,
+    CSRT_TI_GENERIC_TYPE = 1 << 18, CSRT_TI_GENERIC_DEFINITION = 1 << 19, CSRT_TI_CONSTRUCTED_GENERIC = 1 << 20,
+    CSRT_TI_GENERIC_PARAMETER = 1 << 21, CSRT_TI_CONTAINS_GENERIC_PARAMETERS = 1 << 22, CSRT_TI_POINTER = 1 << 23,
+    CSRT_TI_SZARRAY = 1 << 24, CSRT_TI_VARIABLE_BOUND_ARRAY = 1 << 25, CSRT_TI_TYPE_DEFINITION = 1 << 26,
+    CSRT_TI_BYREF_LIKE = 1 << 27, CSRT_TI_NULLABLE = 1 << 28, CSRT_TI_HAS_ELEMENT_TYPE = 1 << 29,
+    CSRT_TI_BYREF = 1 << 30, /* CSRT_MT_BYREF types only */
+};
+// Bits above 31 (uint64_t flags).
+#define CSRT_TI_REFERENCE_TYPE (1ull << 32)      /* for variance and array covariance */
+#define CSRT_TI_NO_HIERARCHY (1ull << 33)        /* base type not described (open generic types) */
+#define CSRT_TI_SERIALIZABLE (1ull << 34)        /* Type.IsSerializable (ModuleCodeGen.TypeInfo.cs) */
+#define CSRT_TI_ARRAY_INTERFACE (1ull << 35)     /* IList<T>, ICollection<T>, IEnumerable<T>, IReadOnlyList<T>, IReadOnlyCollection<T> */
+#define CSRT_TI_NO_INTERFACES (1ull << 36)       /* implemented interfaces not described (open generic types) */
+#define CSRT_TI_INTERFACES_INEXACT (1ull << 37)  /* the list misses interfaces .NET reports: GetInterfaces() can't answer */
+#define CSRT_TI_RANK_SHIFT 48                    /* csrt_TypeRecord only */
+#define CSRT_TI_METADATA_SERIALIZABLE (1ull << 31) /* TypeAttributes.Serializable, which an enum or delegate type need not carry */
+#define CSRT_TI_BEFORE_FIELD_INIT (1ull << 38)   /* TypeAttributes.BeforeFieldInit */
+#define CSRT_TI_SEQUENTIAL_LAYOUT (1ull << 39)
+#define CSRT_TI_EXPLICIT_LAYOUT (1ull << 44)
+#define CSRT_TI_STRING_FORMAT_SHIFT 45           /* 2 bits: TypeAttributes.StringFormatMask >> 16 */
+#define CSRT_TI_SPECIAL_NAME (1ull << 47)
+#define CSRT_TI_ELEMENT_CLASS_SHIFT 40           /* 4 bits: primitives that share array storage (int[] and uint[], E[]) */
+
+// One type's metadata as the runtime reads it, unpacked from its csrt_TypeRecord the first time it is asked for.
+typedef struct csrt_TypeInfo {
+    const csrt_MethodTable* mt;
+    const csrt_MethodTable* base;                 // Type.BaseType
+    const csrt_MethodTable* element;              // Type.GetElementType(); enums: the underlying type
+    const csrt_MethodTable* definition;           // Type.GetGenericTypeDefinition()
+    const csrt_MethodTable* declaring;            // Type.DeclaringType
+    const csrt_MethodTable* const* generic_args;  // arguments (constructed types) or parameters (definitions)
+    const csrt_MethodTable* const* interfaces;    // all implemented interfaces (tagged: see csrt_TypeInfoTable)
+    const char* namespace_name;                   // Type.Namespace (NULL: null)
+    const char* assembly;                         // Assembly.FullName (NULL: unknown to csharpc)
+    uint64_t flags;                               // CSRT_TI_*
+    uint32_t generic_count;
+    uint32_t interface_count;
+    uint32_t rank;                                // arrays: rank; generic parameters: position
+    uint32_t variance;                            // 2 bits per generic argument: 1 = out, 2 = in
+} csrt_TypeInfo;
+
+// Synthesized T[] TypeInfo entry (type.c, Array.CreateInstance / MakeArrayType for a T[] not named at compile time).
+typedef struct { csrt_ArrayMethodTable array_mt; csrt_TypeInfo info; char* name; } csrt_SynthesizedArray;
+
+// The same in the executable: no pointers, so it needs no relocation and lives in shared read-only pages (as pointers it was
+// 96 bytes a type plus 8 per argument and interface, all relocated). A type reference is 0 (none) or an index into `types` + 1;
+// in an interface list, type_count + 1 + k is lazy interface k.
+typedef struct csrt_TypeRecord {
+    uint32_t flags_low, flags_high;               // CSRT_TI_*, and from CSRT_TI_RANK_SHIFT the rank
+    uint32_t base, element, definition, declaring;
+    uint32_t generic_args, interfaces;            // where the lists start in `refs`: their length, then their items; the
+                                                  // arguments' variance follows them
+    uint32_t names;                               // into `names`
+} csrt_TypeRecord;
+#define CSRT_TYPE_RECORD_FLAGS(r) ((uint64_t)(r)->flags_high << 32 | (r)->flags_low)
+typedef struct { const char* namespace_name; const char* assembly; } csrt_TypeNames;
+
+// An interface only Type.GetInterfaces() hands out (IAdditiveIdentity<int, int> on int, IList<T> on an
+// array) has no method table of its own: its record (after the types' records) is referenced by number, and csrt
+// synthesizes the method table (named lazy_names[k] + "[" + the arguments' names + "]" when generic) and its
+// TypeInfo the first time it is needed. In a csrt_TypeInfo's `interfaces`, (k << 1 | 1).
+typedef struct {
+    uint32_t count;                               // types with a record: types[i] is described by records[i]
+    uint32_t type_count;                          // all of `types`; those after `count` are only referred to
+    uint32_t lazy_count;
+    uint32_t reserved;
+    const csrt_MethodTable* const* types;
+    const csrt_TypeRecord* records;               // `count`, then `lazy_count` of them
+    const uint32_t* refs;
+    const csrt_TypeNames* names;
+    const char* const* lazy_names;
+} csrt_TypeInfoTable;
+
+// Member metadata (constructors, methods, parameters, custom attributes): generated at compile time
+// by ModuleCodeGen.Reflection.cs for the types the program hands to [DynamicallyAccessedMembers]
+// locations (NativeAOT's model, docs/adr/0018-reflection-metadata.md), read by the corelib
+// (corelib/Reflection/Members.cs). Only programs that reflect over members carry the table.
+// CustomAttributeData of one attribute application: its shape, then one csrt_AttributeValue per constructor argument and per
+// named argument. The corelib builds the object (RuntimeCustomAttributeDataImpl.Create). A shape is shared by the applications
+// with the same constructor, argument types and named members, so an application costs its values only.
+typedef struct csrt_AttributeShape {
+    const csrt_MethodTable* type;   // the attribute class
+    uint32_t parameter_count, fixed_count, named_count, reserved;
+    const void* items[];            // the parameter types, the fixed arguments' types, then per named argument its name
+                                    // (a string object, "F:" or "P:" and the member's name) and its type
+} csrt_AttributeShape;
+// The low two bits tell the kinds apart:
+//   0: null, a string object, or a boxed primitive to copy (a constant { method table, 64-bit value }; enums: the underlying value)
+//   1: a method table: its Type object    2: an array of values: { uintptr_t count; csrt_AttributeValue items[]; }
+//   3: an object[]: the same with each element's method table before its value
+typedef uintptr_t csrt_AttributeValue;
+typedef struct csrt_AttributeData { const csrt_AttributeShape* shape; csrt_AttributeValue values[]; } csrt_AttributeData;
+
+// Only immutable reflection leaf records and method-list entries store 32-bit
+// effective addresses on PS3. The pointers passed to runtime functions remain LP64.
+#if defined(CSHARPC_TARGET_PS3) && defined(CSHARPC_PS3_COMPACT_REFLECTION)
+#define CSRT_REFLECTION_PTR(type, name) uint32_t name
+#define CSRT_REFLECTION_FN(ret, name, args) uint32_t name
+#else
+#define CSRT_REFLECTION_PTR(type, name) type name
+#define CSRT_REFLECTION_FN(ret, name, args) ret (*name) args
+#endif
+
+typedef struct csrt_AttributeRecord {
+    CSRT_REFLECTION_PTR(const csrt_MethodTable*, type);   // the attribute class
+    CSRT_REFLECTION_FN(void*, create, (void));          // a new instance of the attribute, as GetCustomAttributes returns it
+    CSRT_REFLECTION_PTR(const csrt_AttributeData*, data); // its CustomAttributeData; NULL in a program that never asks for one
+} csrt_AttributeRecord;
+
+enum { CSRT_PARAM_HAS_DEFAULT = 1 << 16, CSRT_PARAM_BYREF = 1 << 17, CSRT_PARAM_MODREQ_IN = 1 << 18 };  // above ParameterAttributes' 16 bits
+typedef struct csrt_ParameterRecord {
+    CSRT_REFLECTION_PTR(const char*, name);               // UTF-8; NULL: unnamed
+    CSRT_REFLECTION_PTR(const csrt_MethodTable*, type);   // the parameter type (the element type for by-ref parameters)
+    CSRT_REFLECTION_FN(void*, default_value, (void));   // CSRT_PARAM_HAS_DEFAULT: the boxed constant (NULL here: a null default)
+    CSRT_REFLECTION_PTR(const csrt_AttributeRecord*, attributes);
+    uint32_t attribute_count;
+    uint32_t flags;                 // ParameterAttributes | CSRT_PARAM_*
+} csrt_ParameterRecord;
+
+enum { CSRT_METHOD_SOURCE_LAMBDA = 1 /* a lambda/local function lowered by csharpc: no .NET name */,
+       CSRT_METHOD_NO_INHERITED_ATTRIBUTES = 2 /* an override whose overridden methods have no inheritable attributes */,
+       CSRT_METHOD_INIT_ONLY = 16 /* an init accessor: modreq(IsExternalInit) on its return */, CSRT_METHOD_RETURN_MODREQ_IN = 32,
+       CSRT_METHOD_RETURN_ROW = 64 /* the return value has a parameter row (its ParameterInfo's name is "", not null) */,
+       CSRT_METHOD_BYREF_RETURN = 8 /* return_type is the element type of a by-ref return */,
+       CSRT_METHOD_GENERIC_DEFINITION = 4 /* a generic method definition: its signature's method type parameters are not described */ };
+typedef struct csrt_MethodRecord {
+    CSRT_REFLECTION_PTR(const char*, name);                          // ".ctor" for constructors
+    CSRT_REFLECTION_PTR(const csrt_MethodTable*, declaring);
+    CSRT_REFLECTION_PTR(const csrt_MethodTable*, return_type);       // NULL: void (and constructors)
+    CSRT_REFLECTION_FN(void*, invoke, (void* target, void* args)); // object Invoke(object target, object[] args); NULL: not invokable
+    CSRT_REFLECTION_PTR(const csrt_ParameterRecord*, parameters);
+    CSRT_REFLECTION_PTR(const csrt_AttributeRecord*, attributes);
+    uint32_t parameter_count;
+    uint32_t attribute_count;
+    uint32_t method_attributes;                // MethodAttributes
+    uint32_t flags;                            // CSRT_METHOD_*
+    CSRT_REFLECTION_PTR(const void*, function);                      // an instance method's own function (MethodInfo.CreateDelegate); NULL: none
+    CSRT_REFLECTION_PTR(const void*, identity);                      // one address per method: records of the same method (in a type's list,
+                                               // a property's accessor, an expression tree's ldtoken) are one MethodInfo
+    CSRT_REFLECTION_PTR(const void*, open_function);                 // (ignored target, this, args...) of an instance method of a class or
+                                               // interface (an open instance delegate, MethodInfo.CreateDelegate); NULL: none
+    CSRT_REFLECTION_PTR(const csrt_AttributeRecord*, return_attributes);  // the attributes of the return parameter (MethodInfo.ReturnParameter)
+    uint32_t return_attribute_count;
+    uint32_t impl_attributes;                  // MethodImplAttributes
+} csrt_MethodRecord;
+
+// MethodInfo.CreateDelegate: the Invoke signatures of the delegate types the program names.
+typedef struct { const csrt_MethodTable* mt; const csrt_MethodTable* return_type; const csrt_MethodTable* const* parameters;
+                 uint32_t parameter_count; uint32_t reserved; } csrt_DelegateSignature;
+void* csrt_delegate_create(const csrt_MethodTable* mt, void* target, const void* fn);
+void* csrt_gc_object_base(const void* p);   // the heap object an interior pointer is in, or NULL
+
+// Which member kinds an entry lists (DynamicallyAccessedMemberTypes they were kept for).
+enum { CSRT_RI_PUBLIC_CONSTRUCTORS = 1, CSRT_RI_NONPUBLIC_CONSTRUCTORS = 2, CSRT_RI_PUBLIC_METHODS = 4,
+       CSRT_RI_NONPUBLIC_METHODS = 8, CSRT_RI_ATTRIBUTES = 16, CSRT_RI_PUBLIC_PROPERTIES = 32, CSRT_RI_NONPUBLIC_PROPERTIES = 64,
+       CSRT_RI_ATTRIBUTES_UNKNOWN = 128 /* the type's attributes can't be listed exactly: querying them throws */,
+       CSRT_RI_PUBLIC_FIELDS = 256, CSRT_RI_NONPUBLIC_FIELDS = 512,
+       CSRT_RI_PUBLIC_EVENTS = 1024, CSRT_RI_NONPUBLIC_EVENTS = 2048,
+       CSRT_RI_FIELDS_HIDDEN = 8192 /* a reference-assembly type in the chain hides its non-public fields */ };
+enum { CSRT_PROPERTY_PUBLIC = 1 /* an accessor is public */, CSRT_PROPERTY_STATIC = 2, CSRT_PROPERTY_BYREF = 4 /* type is the element type */, CSRT_PROPERTY_MODREQ_IN = 8 };
+typedef struct csrt_PropertyRecord {
+    CSRT_REFLECTION_PTR(const char*, name);
+    CSRT_REFLECTION_PTR(const csrt_MethodTable*, type);
+    CSRT_REFLECTION_PTR(const csrt_MethodRecord*, getter);           // NULL: no get accessor
+    CSRT_REFLECTION_PTR(const csrt_MethodRecord*, setter);           // NULL: no set accessor
+    CSRT_REFLECTION_PTR(const csrt_AttributeRecord*, attributes);
+    uint32_t attribute_count;
+    uint32_t flags;                            // CSRT_PROPERTY_*
+} csrt_PropertyRecord;
+typedef struct csrt_FieldRecord {
+    CSRT_REFLECTION_PTR(const char*, name);
+    CSRT_REFLECTION_PTR(const csrt_MethodTable*, declaring);
+    CSRT_REFLECTION_PTR(const csrt_MethodTable*, type);
+    CSRT_REFLECTION_FN(void*, get, (void* target));                // object GetValue(object target): boxed; target NULL for static fields
+    CSRT_REFLECTION_FN(void, set, (void* target, void* value));    // SetValue (throws for constants)
+    CSRT_REFLECTION_PTR(const csrt_AttributeRecord*, attributes);
+    uint32_t attribute_count;
+    uint32_t field_attributes;                 // FieldAttributes | CSRT_FIELD_*
+} csrt_FieldRecord;
+enum { CSRT_FIELD_VOLATILE = 1 << 29, CSRT_FIELD_ATTRIBUTES_UNKNOWN = 1 << 30 /* the field's attributes can't be listed exactly: querying them throws */ };
+enum { CSRT_EVENT_PUBLIC = 1 /* an accessor is public */, CSRT_EVENT_STATIC = 2,
+       CSRT_EVENT_ATTRIBUTES_UNKNOWN = 4 /* the event's attributes can't be listed exactly: querying them throws */,
+       CSRT_EVENT_HAS_OTHER_METHODS = 8 /* IL `.other` accessors, not described: GetOtherMethods throws */ };
+typedef struct csrt_EventRecord {
+    CSRT_REFLECTION_PTR(const char*, name);
+    CSRT_REFLECTION_PTR(const csrt_MethodTable*, declaring);
+    CSRT_REFLECTION_PTR(const csrt_MethodTable*, type);              // the event handler type
+    CSRT_REFLECTION_PTR(const csrt_MethodRecord*, add);              // NULL: no accessor visible from the reflected type
+    CSRT_REFLECTION_PTR(const csrt_MethodRecord*, remove);
+    CSRT_REFLECTION_PTR(const csrt_MethodRecord*, raise);
+    CSRT_REFLECTION_PTR(const csrt_AttributeRecord*, attributes);
+    uint32_t attribute_count;
+    uint32_t flags;                            // CSRT_EVENT_*
+    uint32_t event_attributes;                 // EventAttributes
+    uint32_t reserved;
+} csrt_EventRecord;
+#undef CSRT_REFLECTION_PTR
+#undef CSRT_REFLECTION_FN
+
+#if defined(CSHARPC_TARGET_PS3) && defined(CSHARPC_PS3_COMPACT_REFLECTION)
+typedef uint32_t csrt_MethodRecordReference;
+#else
+typedef const csrt_MethodRecord* csrt_MethodRecordReference;
+#endif
+typedef struct csrt_ReflectionInfo {
+    const csrt_MethodRecordReference* constructors;
+    const csrt_MethodRecordReference* methods;
+    const csrt_AttributeRecord* attributes;    // the type's (or generic parameter's) own custom attributes
+    const csrt_PropertyRecord* properties;
+    uint32_t constructor_count;
+    uint32_t method_count;
+    uint32_t attribute_count;
+    uint32_t described;                        // CSRT_RI_*
+    uint32_t property_count;
+    uint32_t field_count;
+    const csrt_FieldRecord* fields;
+    const csrt_EventRecord* events;
+    uint32_t event_count;
+    const csrt_AttributeRecord* inherited_attributes;  // Type.GetCustomAttributes(inherit: true): own + inherited from the base classes
+    uint32_t inherited_attribute_count;
+    uint32_t inherited_known;                  // 1: the list above is exact (otherwise the query reports the base types' attributes as unknown)
+} csrt_ReflectionInfo;
+typedef struct { const csrt_MethodTable* mt; const csrt_ReflectionInfo* info; } csrt_ReflectionEntry;
+typedef struct { int64_t count; const csrt_ReflectionEntry* entries; } csrt_ReflectionTable;
+
+// Delegate.Method: the method a delegate's function pointer stands for.
+typedef struct { const void* fn; const csrt_MethodRecord* method; } csrt_DelegateMethodEntry;
+typedef struct { int64_t count; const csrt_DelegateMethodEntry* entries; } csrt_DelegateMethodTable;
+// Virtual / interface delegates: (target_mt, fn) identifies the exact override on the receiver's runtime type
+// (under --shared-generics several instantiations share one canonical fn in their vtables/interface maps).
+typedef struct { const csrt_MethodTable* target_mt; const void* fn; const csrt_MethodRecord* method; } csrt_VirtualDelegateMethodEntry;
+typedef struct { int64_t count; const csrt_VirtualDelegateMethodEntry* entries; } csrt_VirtualDelegateMethodTable;
+
+// Type.FullName where it differs from the method table's name (generic instantiations print
+// assembly-qualified arguments, generic parameters have none); `unknown`: csharpc can't tell.
+// A generic instantiation's name is composed at run time, "Definition[[Arg1FullName, Arg1Assembly],...]" (each argument's
+// FullName looked up the same way), instead of storing every instantiation's expanded name (a third of an expression-tree
+// program's strings). codes[i] describes types[i]: 0 no FullName (null), 1 unknown, (s << 2 | 2) strings[s], (c << 2 | 3) the
+// ULEB128-encoded composition at compositions + c: the definition (a string index), the argument count, then
+// (type index, assembly string index) per argument. Only `types` and `strings` hold pointers (relocated); the rest is indices.
+enum { CSRT_TYPE_NAME_NULL = 0, CSRT_TYPE_NAME_UNKNOWN = 1, CSRT_TYPE_NAME_STRING = 2, CSRT_TYPE_NAME_COMPOSED = 3 };
+enum { CSRT_TYPE_NAME_CODES16 = 1 };
+typedef struct {
+    uint32_t count;                         // types with a code
+    uint32_t flags;                         // CSRT_TYPE_NAME_CODES16: codes is uint16_t[count], else uint32_t[count]
+    const csrt_MethodTable* const* types;   // `count` of them, then those only used as arguments (named by their method tables)
+    const void* codes;
+    const char* const* strings;
+    const uint8_t* compositions;
+} csrt_TypeNameTable;
+
+// Type system -------------------------------------------------------------------------------
+void* csrt_isinst_class(void* obj, const csrt_MethodTable* type);   // obj if it is a `type`, else null
+void* csrt_castclass(void* obj, const csrt_MethodTable* type);      // obj, or InvalidCastException
+void* const* csrt_interface_slots(void* obj, const csrt_MethodTable* interface_type);  // obj non-null
+// Array covariance, called when an array's method table isn't the one of its static type (the inline test):
+// stelem.ref's check (ArrayTypeMismatchException unless value is null or fits the element type) and
+// ldelema's / new Span<T>(T[])'s (the element type must be exactly the static one's).
+void csrt_array_store_check(void* array, void* value);
+void csrt_array_exact_check(void* array, const csrt_MethodTable* expected);
+// Array.Copy between arrays of reference types whose runtime element types may need a cast per element,
+// and untyped System.Array copies / value-type assignability checks.
+void csrt_array_copy_checked(void* source, int64_t source_index, void* destination, int64_t destination_index, int64_t length,
+                             const csrt_MethodTable* destination_type);
+bool csrt_array_accepts_value_type(void* array, const csrt_MethodTable* value_mt, bool is_nullable);
+int32_t csrt_array_copy_untyped(void* source, int64_t source_index, void* destination, int64_t destination_index, int64_t length);
+// The same through a call site's cache (a zero-initialized uint64_t per site).
+void* const* csrt_interface_slots_cached(void* obj, const csrt_MethodTable* interface_type, uint64_t* site);
+void* const* csrt_interface_slots_cached_shared(void* obj, const csrt_MethodTable* interface_type, uint64_t* site);
+csrt_String* csrt_object_to_string(void* obj);                      // virtual ToString(); null -> ""
+csrt_String* csrt_object_to_string_default(void* obj);              // System.Object.ToString()
+bool csrt_object_equals_default(void* self, void* other);
+int32_t csrt_object_get_hash_code_default(void* self);
+// RuntimeHelpers.GetHashCode: its own symbol, as method tables declare the slot above with their own signature.
+int32_t csrt_identity_hash(void* self);
+
+// Strings -----------------------------------------------------------------------------------
+csrt_String* csrt_string_concat(csrt_String* a, csrt_String* b);
+csrt_String* csrt_string_concat_net(csrt_String* a, csrt_String* b);  // string.Concat / `+`: .NET's identities (#492)
+csrt_String* csrt_string_empty_object(void);                        // string.Empty (csrt_string_empty)
+bool csrt_string_equals(csrt_String* a, csrt_String* b);
+int32_t csrt_string_get_hash_code(csrt_String* s); // Marvin, seeded per process
+void csrt_string_hash_init(void);                  // draws the seed (csrt_init)
+void csrt_os_random(void* buffer, size_t count);   // OS entropy; stops the program if it fails
+bool csrt_string_is_null_or_empty(csrt_String* s);
+uint16_t csrt_string_char_at(csrt_String* s, int32_t index);
+csrt_String* csrt_string_from_i32(int32_t v);
+csrt_String* csrt_string_from_i64(int64_t v);
+csrt_String* csrt_string_from_u32(uint32_t v);
+csrt_String* csrt_string_from_u64(uint64_t v);
+csrt_String* csrt_string_from_f64(double v);
+csrt_String* csrt_string_from_f32(float v);
+csrt_String* csrt_string_from_bool(bool v);
+csrt_String* csrt_string_from_char(uint16_t v);
+
+// Console -----------------------------------------------------------------------------------
+void csrt_console_write_string(csrt_String* s);
+void csrt_console_write_i32(int32_t v);
+void csrt_console_write_i64(int64_t v);
+void csrt_console_write_u32(uint32_t v);
+void csrt_console_write_u64(uint64_t v);
+void csrt_console_write_bool(bool v);
+void csrt_console_write_char(uint16_t v);
+void csrt_console_newline(void);
+
+// Environment / Math ---------------------------------------------------------------------------
+int64_t csrt_environment_tick_count64(void);
+_Noreturn void csrt_environment_exit(int32_t code);
+
+#ifdef _WIN32
+/// The I/O completion port as the thread pool uses it (iocp.c, async.c): `run` runs a packet (true: it moved many bytes), `wait` sleeps
+/// until a packet arrives (true: a completion for `run`; false: the pool's own wake-up), `wake` posts a wake-up.
+typedef struct {
+    bool (*run)(void* key, void* packet);
+    bool (*wait)(void** key, void** packet);
+    bool (*wake)(void);
+} csrt_PoolPort;
+#endif
+
+#endif
+
+// Boxing -------------------------------------------------------------------------------------
+// A boxed primitive is { mt, value } with the value at offset 8. One method table per primitive,
+// whose vtable formats / compares the payload (so `object o = 42; o.ToString()` is "42").
+#define CSRT_BOXED_TYPES(X) \
+    X(Int32, int32_t) X(Int64, int64_t) X(UInt32, uint32_t) X(UInt64, uint64_t) \
+    X(Int16, int16_t) X(UInt16, uint16_t) X(Byte, uint8_t) X(SByte, int8_t) \
+    X(Double, double) X(Single, float) X(Boolean, bool) X(Char, uint16_t) X(IntPtr, intptr_t) X(UIntPtr, uintptr_t)
+#define CSRT_DECLARE_BOXED_MT(Name, CType) extern const csrt_BuiltinMethodTable csrt_Boxed_##Name##_MT;
+CSRT_BOXED_TYPES(CSRT_DECLARE_BOXED_MT)
+void* csrt_unbox(void* obj, const csrt_MethodTable* type);   // payload address, or NRE / InvalidCast (enums as their underlying type)
+void* csrt_unbox_exact(void* obj, const csrt_MethodTable* type);  // the same for Nullable<T>: the exact type only
+
+// Boxed enums: Enum.Equals (same type, same payload bytes). Structs get generated Equals/GetHashCode.
+bool csrt_valuetype_equals(void* self, void* other);
+// Enum.HasFlag when the boxed enum type isn't known at the call site (IL boxes after a branch merge).
+// Throws on wasm return after throw (CSRT_THROWS helpers are void); keep a bool return for the fast path.
+bool csrt_enum_has_flag(void* self, void* flag);

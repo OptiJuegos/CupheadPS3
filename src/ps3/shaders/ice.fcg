@@ -1,0 +1,28 @@
+// Cuphead/Sprites/IceCubes (Mortimer Freeze's ice): texels over _CutoffMax, or with green and blue under
+// their cutoffs, as they are; under _CutoffMin nothing; the rest the blurred grab behind them lit by the
+// texel, toward the texel by _BlendValue.
+void main(
+    float4 v_color : COLOR0,
+    float2 v_uv : TEXCOORD0,
+    float4 v_blend : TEXCOORD1,
+    float4 p0 : TEXCOORD2,
+    float4 p1 : TEXCOORD3,
+    float4 p2 : TEXCOORD4,
+    float4 wpos : WPOS,
+    uniform sampler2D tex : TEXUNIT0,
+    uniform sampler2D grab : TEXUNIT1,   // the target as it was just before (Unity's GrabPass)
+    out float4 o_color : COLOR)
+{
+    float4 t = tex2D(tex, v_uv);
+    float keep = max(step(p0.y, t.a) * (1.0 - step(t.a, p0.y)), (1.0 - step(p0.w, t.g)) * (1.0 - step(p1.x, t.b)) * (1.0 - step(t.a, 0.0)));
+    float none = (1.0 - keep) * (1.0 - step(p0.z, t.a));
+    float2 g = wpos.xy * p2.zw;
+    float d = p0.x * t.a;
+    float3 b = tex2D(grab, g - float2(0.0, 3.0 * d)).rgb * 0.0205 + tex2D(grab, g - float2(0.0, 2.0 * d)).rgb * 0.0855 +
+               tex2D(grab, g - float2(0.0, d)).rgb * 0.232 + tex2D(grab, g).rgb * 0.324 + tex2D(grab, g + float2(0.0, d)).rgb * 0.232 +
+               tex2D(grab, g + float2(0.0, 2.0 * d)).rgb * 0.0855 + tex2D(grab, g + float2(0.0, 3.0 * d)).rgb * 0.0205;
+    float3 lit = saturate(2.0 * t.rgb);
+    float3 l = saturate(2.0 * t.rgb - 1.0) * (1.0 - b * lit) + b * lit;
+    float4 o = float4(lerp(l, t.rgb, p1.y), 1.0);
+    o_color = lerp(lerp(o, float4(0.0, 0.0, 0.0, 0.0), none), t, keep);
+}

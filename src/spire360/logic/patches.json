@@ -1,0 +1,1489 @@
+{
+  "comment": "Static IL patches applied to the player's sts2.dll by Spire.Patcher (tools/build_logic.py). Each replaces a Harmony patch from sts2-cli; handlers for 'redirect' ids are in logic/Spire.Logic/Hooks.cs. A missing non-optional target fails the build: that is the signal the game API moved (see docs/LOGIC_BUILD.md).",
+  "patches": [
+    {
+      "id": "ui",
+      "action": "redirect_calls_into",
+      "namespaces": [
+        "MegaCrit.Sts2.Core.Nodes",
+        "MegaCrit.sts2.Core.Nodes",
+        "MegaCrit.Sts2.Core.Bindings.MegaSpine"
+      ],
+      "note": "Cuts the game logic off from its Godot UI layer: every call from logic into a UI class (namespace MegaCrit.Sts2.Core.Nodes.*, or any game class deriving from a Godot class, e.g. NDebugAudioManager) becomes a recorded presentation cue (sound, VFX, speech, music) with a safe default result. A singleton getter (NCombatRoom.Instance) heading a ?. chain that is a statement of its own returns a stand-in instead of null, so calls such as Instance?.PlaySplashVfx(...) or Instance?.CombatVfxContainer.AddChildSafely(NThinSliceVfx.Create(...)) are recorded rather than skipped; chains that dereference or keep a UI result outside the UI keep the null (Spire.Patcher IsStatementUiChain).",
+      "godot_subclasses": true,
+      "stand_in_singletons": true,
+      "null_tolerant": [
+        "MegaCrit.Sts2.Core.Helpers.GodotTreeExtensions::AddChildSafely"
+      ]
+    },
+    {
+      "id": "ui.strip",
+      "action": "strip_bodies",
+      "namespaces": [
+        "MegaCrit.Sts2.Core.Nodes",
+        "MegaCrit.sts2.Core.Nodes"
+      ],
+      "note": "The Godot UI layer never runs headless (the 'ui' patch redirects every call into it). Method bodies of the Godot-derived classes there (nodes, and what is nested in them) become a throw so the AOT builds do not compile the UI (console code size). Constructors stay, as do the static AssetPaths getters (paths only: PreloadManager's sets, which the logic hands the client to read ahead), and plain helper classes in those namespaces (EpochComparer) are untouched. A 'headless: ...' NotSupportedException in a log means the logic reached UI code."
+    },
+    {
+      "id": "godot.null_safe",
+      "action": "null_safe_calls_into",
+      "namespaces": [
+        "Godot"
+      ],
+      "note": "Game logic calls into Godot engine objects (scenes from the asset cache, tweens, nodes) that are null without the engine. A null receiver now skips the call with a safe default; non-null receivers (stub objects) behave as before."
+    },
+    {
+      "id": "task.delay",
+      "action": "replace_calls",
+      "type": "System.Threading.Tasks.Task",
+      "method": "Delay",
+      "note": "Game code awaits Task.Delay for pacing (e.g. Amalgamator). A real timer would leave the adapter reporting a decision mid-effect; every call completes at once and records a 'wait' cue instead."
+    },
+    {
+      "id": "sentry.auto_init",
+      "action": "return_default",
+      "type": "SentryAutoInit",
+      "method": "Init",
+      "optional": true,
+      "note": "v0.111.0+: the module initializer starts Sentry crash reporting through Sentry.Godot. No crash reporting off the PC game."
+    },
+    {
+      "id": "sentry.Shutdown",
+      "action": "return_default",
+      "type": "MegaCrit.Sts2.Core.Debug.SentryService",
+      "method": "Shutdown",
+      "all_overloads": true,
+      "optional": true,
+      "note": "v0.111.0+: crash reporting through Sentry.Godot; nothing to report to off the PC game."
+    },
+    {
+      "id": "sentry.SetTag",
+      "action": "return_default",
+      "type": "MegaCrit.Sts2.Core.Debug.SentryService",
+      "method": "SetTag",
+      "all_overloads": true,
+      "optional": true,
+      "note": "v0.111.0+: crash reporting through Sentry.Godot; nothing to report to off the PC game."
+    },
+    {
+      "id": "sentry.SetExtra",
+      "action": "return_default",
+      "type": "MegaCrit.Sts2.Core.Debug.SentryService",
+      "method": "SetExtra",
+      "all_overloads": true,
+      "optional": true,
+      "note": "v0.111.0+: crash reporting through Sentry.Godot; nothing to report to off the PC game."
+    },
+    {
+      "id": "sentry.InitializeForTesting",
+      "action": "return_default",
+      "type": "MegaCrit.Sts2.Core.Debug.SentryService",
+      "method": "InitializeForTesting",
+      "all_overloads": true,
+      "optional": true,
+      "note": "v0.111.0+: crash reporting through Sentry.Godot; nothing to report to off the PC game."
+    },
+    {
+      "id": "sentry.Initialize",
+      "action": "return_default",
+      "type": "MegaCrit.Sts2.Core.Debug.SentryService",
+      "method": "Initialize",
+      "all_overloads": true,
+      "optional": true,
+      "note": "v0.111.0+: crash reporting through Sentry.Godot; nothing to report to off the PC game."
+    },
+    {
+      "id": "sentry.DisableSentryIfModded",
+      "action": "return_default",
+      "type": "MegaCrit.Sts2.Core.Debug.SentryService",
+      "method": "DisableSentryIfModded",
+      "all_overloads": true,
+      "optional": true,
+      "note": "v0.111.0+: crash reporting through Sentry.Godot; nothing to report to off the PC game."
+    },
+    {
+      "id": "sentry.CaptureMessage",
+      "action": "return_default",
+      "type": "MegaCrit.Sts2.Core.Debug.SentryService",
+      "method": "CaptureMessage",
+      "all_overloads": true,
+      "optional": true,
+      "note": "v0.111.0+: crash reporting through Sentry.Godot; nothing to report to off the PC game."
+    },
+    {
+      "id": "sentry.CaptureException",
+      "action": "return_default",
+      "type": "MegaCrit.Sts2.Core.Debug.SentryService",
+      "method": "CaptureException",
+      "all_overloads": true,
+      "optional": true,
+      "note": "v0.111.0+: crash reporting through Sentry.Godot; nothing to report to off the PC game."
+    },
+    {
+      "id": "sentry.AfterGameInit",
+      "action": "return_default",
+      "type": "MegaCrit.Sts2.Core.Debug.SentryService",
+      "method": "AfterGameInit",
+      "all_overloads": true,
+      "optional": true,
+      "note": "v0.111.0+: crash reporting through Sentry.Godot; nothing to report to off the PC game."
+    },
+    {
+      "id": "sentry.AddBreadcrumb",
+      "action": "return_default",
+      "type": "MegaCrit.Sts2.Core.Debug.SentryService",
+      "method": "AddBreadcrumb",
+      "all_overloads": true,
+      "optional": true,
+      "note": "v0.111.0+: crash reporting through Sentry.Godot; nothing to report to off the PC game."
+    },
+    {
+      "id": "cmd.wait",
+      "action": "redirect",
+      "type": "MegaCrit.Sts2.Core.Commands.Cmd",
+      "method": "Wait",
+      "all_overloads": true,
+      "note": "UI animation delays. Completes at once (no scene tree) and records a 'wait' cue with the duration, which the presentation uses for pacing (sts2-cli: PatchCmdWait)."
+    },
+    {
+      "id": "cmd.custom_scaled_wait",
+      "action": "redirect",
+      "type": "MegaCrit.Sts2.Core.Commands.Cmd",
+      "method": "CustomScaledWait",
+      "all_overloads": true,
+      "note": "The fast / standard wait (the turn banners' 0.8 s, ...). It skips itself headless (NonInteractiveMode under TestMode); the hook records the wait the game's FastMode setting would make."
+    },
+    {
+      "id": "time.play_clock",
+      "action": "replace_calls",
+      "type": "Godot.Time",
+      "method": "GetTicksMsec",
+      "in_types": ["MegaCrit.Sts2.Core.Models.CardModel::OnPlayWrapper"],
+      "note": "OnPlayWrapper ends a play with CustomScaledWait(0.15 - elapsed, 0.3 - elapsed), elapsed by Time.GetTicksMsec since the play started. Headless the effects take no time, so the clock is the waits recorded meanwhile (Steps.ClockMs): a play waits only what its effects did not."
+    },
+    {
+      "id": "card.pile_tween",
+      "action": "replace_calls",
+      "type": "MegaCrit.Sts2.Core.Commands.CardPileCmd",
+      "method": "GetTweenForCardsChangingPiles",
+      "params": ["IEnumerable`1", "System.Boolean"],
+      "in_types": ["MegaCrit.Sts2.Core.Commands.CardPileCmd::Add"],
+      "note": "CardPileCmd.Add awaits the tween of its cards changing piles; TestMode makes none. The hook records the time it would run (a draw's 0.25 s, Fast 0.1, ...) and returns no tween, as TestMode does."
+    },
+    {
+      "id": "card.shuffle",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Commands.CardPileCmd",
+      "method": "Shuffle",
+      "note": "The discard pile's size as Shuffle starts: its cards fly to the draw pile min(0.045, 0.8 / n) s apart (card.shuffle_tween)."
+    },
+    {
+      "id": "card.shuffle_tween",
+      "action": "replace_calls",
+      "type": "MegaCrit.Sts2.Core.Commands.CardPileCmd",
+      "method": "GetTweenForCardsChangingPiles",
+      "params": ["IEnumerable`1", "System.Boolean"],
+      "in_types": ["MegaCrit.Sts2.Core.Commands.CardPileCmd::Shuffle"],
+      "note": "Shuffle waits between the cards it flies to the draw pile (NCardFlyShuffleVfx), which it skips when TestMode makes no tween. Recorded as those waits; no tween is returned."
+    },
+    {
+      "id": "card.manual_play_tween",
+      "action": "replace_calls",
+      "type": "MegaCrit.Sts2.Core.Hooks.Hook",
+      "method": "AfterCardChangedPiles",
+      "in_types": ["MegaCrit.Sts2.Core.Commands.CardPileCmd::AddDuringManualCardPlay"],
+      "note": "AddDuringManualCardPlay awaits a power card's move to the play pile (0.25 s) before the hook; the hook records it and calls Hook.AfterCardChangedPiles."
+    },
+    {
+      "id": "card.remove_from_combat",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Commands.CardPileCmd",
+      "method": "RemoveFromCombat",
+      "params": ["IEnumerable`1", "System.Boolean"],
+      "note": "RemoveFromCombat burns a card that has a node (in the hand, or played and not a power) with NCardExhaustVfx; headless there is none. Recorded as card_burn cues before the cards leave their piles."
+    },
+    {
+      "id": "branch.card_enqueue_vfx.begin",
+      "action": "call_before",
+      "type": "*",
+      "method": "OnEnqueuePlayVfx",
+      "all_overloads": true,
+      "note": "CardModel.EnqueueManualPlay runs the card's OnEnqueuePlayVfx (a ground fire, the PowerUp animation) alongside the play it queues. Headless it runs inline: Steps.BeginBranch keeps its waits off the turn's timeline."
+    },
+    {
+      "id": "branch.card_enqueue_vfx.end",
+      "action": "call_after",
+      "type": "*",
+      "method": "OnEnqueuePlayVfx",
+      "all_overloads": true,
+      "note": "The end of card_enqueue_vfx's branch."
+    },
+    {
+      "id": "branch.relic_activate.begin",
+      "action": "call_before",
+      "type": "*",
+      "method": "DoActivateVisuals",
+      "all_overloads": true,
+      "note": "A relic's DoActivateVisuals (Flash, IsActivating, Cmd.Wait(1)) runs alongside the effect that triggered it (TaskHelper.RunSafely). Headless it runs inline: Steps.BeginBranch keeps its waits off the turn's timeline."
+    },
+    {
+      "id": "branch.relic_activate.end",
+      "action": "call_after",
+      "type": "*",
+      "method": "DoActivateVisuals",
+      "all_overloads": true,
+      "note": "The end of relic_activate's branch."
+    },
+    {
+      "id": "branch.infested_reveal.begin",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Powers.InfestedPower",
+      "method": "RevealWrigglersAfterDeathAnim",
+      "note": "InfestedPower reveals the Wrigglers after the elite's death animation, alongside the turn. Headless it runs inline: Steps.BeginBranch keeps its waits off the turn's timeline."
+    },
+    {
+      "id": "branch.infested_reveal.end",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.Powers.InfestedPower",
+      "method": "RevealWrigglersAfterDeathAnim",
+      "note": "The end of infested_reveal's branch."
+    },
+    {
+      "id": "branch.stock_reveal.begin",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Powers.StockPower",
+      "method": "RevealReplacementAfterDeathAnim",
+      "note": "StockPower reveals the replacement after the death animation, alongside the turn. Headless it runs inline: Steps.BeginBranch keeps its waits off the turn's timeline."
+    },
+    {
+      "id": "branch.stock_reveal.end",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.Powers.StockPower",
+      "method": "RevealReplacementAfterDeathAnim",
+      "note": "The end of stock_reveal's branch."
+    },
+    {
+      "id": "branch.reattach_vfx.begin",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Powers.ReattachPower",
+      "method": "PlayVfxAndThenRemoveNodes",
+      "note": "ReattachPower's fade of the segments, alongside the turn. Headless it runs inline: Steps.BeginBranch keeps its waits off the turn's timeline."
+    },
+    {
+      "id": "branch.reattach_vfx.end",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.Powers.ReattachPower",
+      "method": "PlayVfxAndThenRemoveNodes",
+      "note": "The end of reattach_vfx's branch."
+    },
+    {
+      "id": "branch.lords_parasol.begin",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Relics.LordsParasol",
+      "method": "PurchaseEverything",
+      "note": "Lord's Parasol buys the merchant's stock one item after another, alongside entering the shop. Headless it runs inline: Steps.BeginBranch keeps its waits off the turn's timeline."
+    },
+    {
+      "id": "branch.lords_parasol.end",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.Relics.LordsParasol",
+      "method": "PurchaseEverything",
+      "note": "The end of lords_parasol's branch."
+    },
+    {
+      "id": "creature.node_visible",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Entities.Creatures.Creature",
+      "method": "SetNodeVisible",
+      "note": "Creature.SetNodeVisible sets the creature node's Visible (a Godot setter, not recorded): recorded as a node_visible cue (InfestedPower hides the Wrigglers until the elite's death animation is over)."
+    },
+    {
+      "id": "combat.turn_end_cards",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Combat.CombatManager",
+      "method": "DoTurnEndCards",
+      "note": "DoTurnEndCards starts each turn-end card (Burn, Decay, ...) at its own offset from this moment (AddTurnEndCardToPlayPileWithDelay, the tasks run alongside each other). Recorded: the presentation clock here."
+    },
+    {
+      "id": "combat.turn_end_card_delay",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Combat.CombatManager",
+      "method": "AddTurnEndCardToPlayPileWithDelay",
+      "note": "A turn-end card's Cmd.Wait(delay), an offset from DoTurnEndCards' start. Headless the cards run in turn, so its wait is what is left of the offset after the cards before it (cmd.wait)."
+    },
+    {
+      "id": "card.play_index",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.CardModel",
+      "method": "set_CurrentPlayIndex",
+      "note": "OnPlayWrapper's replays: from the second play on, a card that is not a power plays NCard.AnimMultiCardPlay (FindOnTable finds no node headless). Recorded as a multi_play cue and its CustomScaledWait(0.4, 0.5)."
+    },
+    {
+      "id": "card.power_fly",
+      "action": "redirect",
+      "type": "MegaCrit.Sts2.Core.Models.CardModel",
+      "method": "PlayPowerCardFlyVfx",
+      "note": "A power card's swoop into its owner (NCardFlyPowerVfx) and the wait on it. Headless NCard.FindOnTable finds no node, so the original would wait CustomScaledWait(0.1, 0.8) for a new card instead; recorded as the game plays a card from the play pile."
+    },
+    {
+      "id": "talk.play",
+      "action": "return_default",
+      "type": "MegaCrit.Sts2.Core.Commands.TalkCmd",
+      "method": "Play",
+      "all_overloads": true,
+      "note": "Superseded by the 'ui' patch (speech bubbles become ui cues). Re-enable if TalkCmd.Play fails for non-UI reasons.",
+      "enabled": false
+    },
+    {
+      "id": "queue.wait_until_empty",
+      "action": "return_completed_task",
+      "type": "*",
+      "method": "WaitUntilQueueIsEmptyOrWaitingOnNonPlayerDrivenAction",
+      "all_overloads": true,
+      "note": "sts2-cli setup.sh patch 2. Try disabling once the adapter runs: on one thread the real wait may now work and would be more faithful."
+    },
+    {
+      "id": "loc.get_raw_text",
+      "action": "redirect",
+      "type": "MegaCrit.Sts2.Core.Localization.LocTable",
+      "method": "GetRawText",
+      "params": [
+        "System.String"
+      ],
+      "note": "Returns the table text, or the key when missing (the original throws)."
+    },
+    {
+      "id": "loc.get_loc_string",
+      "action": "redirect",
+      "type": "MegaCrit.Sts2.Core.Localization.LocTable",
+      "method": "GetLocString",
+      "optional": true
+    },
+    {
+      "id": "loc.is_local_key",
+      "action": "return_const",
+      "value": true,
+      "type": "MegaCrit.Sts2.Core.Localization.LocTable",
+      "method": "IsLocalKey",
+      "optional": true
+    },
+    {
+      "id": "loc.get_loc_strings_with_prefix",
+      "action": "redirect",
+      "type": "MegaCrit.Sts2.Core.Localization.LocTable",
+      "method": "GetLocStringsWithPrefix",
+      "optional": true
+    },
+    {
+      "id": "map.find_matching_segments",
+      "action": "redirect",
+      "type": "MegaCrit.Sts2.Core.Map.MapPathPruning",
+      "method": "FindMatchingSegments",
+      "note": "The act's map generation keys every segment of every path through a StringBuilder and a SortedDictionary of strings: 8 s on the console's translated code at each act change. Spire.Logic's MapPruning gives the same segments, lists and order (a compact key in a hash dictionary; the game's key text once per distinct key, for the order)."
+    },
+    {
+      "id": "vfx.on_creature",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Commands.VfxCmd",
+      "method": "PlayOnCreature",
+      "optional": true,
+      "note": "Records the effect the game would play at a creature's feet (it returns at once in test mode)."
+    },
+    {
+      "id": "vfx.on_creature_center",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Commands.VfxCmd",
+      "method": "PlayOnCreatureCenter",
+      "optional": true,
+      "note": "Records the effect the game would play at a creature's centre."
+    },
+    {
+      "id": "vfx.on_side",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Commands.VfxCmd",
+      "method": "PlayOnSide",
+      "optional": true,
+      "note": "Records the effect the game would play at the middle of a side."
+    },
+    {
+      "id": "vfx.full_screen",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Commands.VfxCmd",
+      "method": "PlayFullScreenInCombat",
+      "optional": true,
+      "note": "Records a full-screen combat effect."
+    },
+    {
+      "id": "deck.preview",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Commands.CardCmd",
+      "method": "Preview",
+      "all_overloads": true,
+      "optional": true,
+      "note": "CardCmd.Preview(card(s), time, style): the cards shown in NRun.GlobalUi's preview container, then flown to their pile; these return before the UI in TestMode. Recorded as deck_card show cues outside combat."
+    },
+    {
+      "id": "deck.preview_add",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Commands.CardCmd",
+      "method": "PreviewCardPileAdd",
+      "all_overloads": true,
+      "optional": true,
+      "note": "CardCmd.PreviewCardPileAdd(result(s), time, style): the cards just added, shown and flown to their pile. Recorded as deck_card add cues outside combat."
+    },
+    {
+      "id": "deck.remove",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Commands.CardPileCmd",
+      "method": "RemoveFromDeck",
+      "params": ["IReadOnlyList`1", "System.Boolean"],
+      "optional": true,
+      "note": "CardPileCmd.RemoveFromDeck(cards, showPreview): the card grows in and burns away (NCardRemoveVfx). Recorded as deck_card remove cues."
+    },
+    {
+      "id": "deck.upgrade.begin",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Commands.CardCmd",
+      "method": "Upgrade",
+      "params": ["IEnumerable`1", "CardPreviewStyle"],
+      "optional": true,
+      "note": "CardCmd.Upgrade(cards, style): its preview style, for the deck cards it upgrades (deck.upgraded)."
+    },
+    {
+      "id": "deck.upgrade.end",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Commands.CardCmd",
+      "method": "Upgrade",
+      "params": ["IEnumerable`1", "CardPreviewStyle"],
+      "optional": true,
+      "note": "The end of CardCmd.Upgrade(cards, style)."
+    },
+    {
+      "id": "deck.upgraded",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.CardModel",
+      "method": "FinalizeUpgradeInternal",
+      "optional": true,
+      "note": "A card upgraded inside CardCmd.Upgrade: a deck card gets NCardUpgradeVfx in the style's container. Recorded as a deck_card upgrade cue."
+    },
+    {
+      "id": "deck.transform.begin",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Commands.CardCmd",
+      "method": "Transform",
+      "params": ["IEnumerable`1", "Rng", "CardPreviewStyle"],
+      "optional": true,
+      "note": "CardCmd.Transform(transformations, rng, style): its preview style (the transformations are not enumerated here)."
+    },
+    {
+      "id": "deck.transformed_from",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.CardModel",
+      "method": "AfterTransformedFrom",
+      "optional": true,
+      "note": "Transform's original card, just before AfterTransformedTo on its replacement."
+    },
+    {
+      "id": "deck.transformed_to",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.CardModel",
+      "method": "AfterTransformedTo",
+      "optional": true,
+      "note": "Transform's replacement: in the deck, NCardTransformVfx (original to replacement) in the style's container. Recorded as a deck_card transform cue."
+    },
+    {
+      "id": "architect.line",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Events.TheArchitect",
+      "method": "PlayCurrentLine",
+      "optional": true,
+      "note": "TheArchitect.OnRoomEnter finds the Architect among the room's creature nodes (none headless); the hook gives it the layout combat's enemy, so its lines, attacks (and their RNG) run as in the game."
+    },
+    {
+      "id": "architect.head",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.Events.TheArchitect",
+      "method": "GetArchitectAnimationState",
+      "optional": true,
+      "note": "PlayCurrentLine's first line: the head stops reading, then looks normal (track 1). Recorded as an anim cue."
+    },
+    {
+      "id": "architect.parts",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.Events.TheArchitect",
+      "method": "DivideWildly",
+      "optional": true,
+      "note": "AnimPlayerAttackIfNecessary's hits: NDamageNumVfx.Create(ArchitectCreature, part, false) and NHitSparkVfx go into NCombatRoom's VFX container, which is null headless (their arguments are never made). The parts are recorded with each hit's VfxCmd.PlayOnCreatureCenter."
+    },
+    {
+      "id": "event.room_vfx.mirror",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.Events.Reflections",
+      "method": "OnRoomEnter",
+      "optional": true,
+      "note": "NEventRoom.Instance?.VfxContainer?.AddChildSafely(NMirrorVfx.Create()): the container is null headless, so Create never runs. Recorded as its ui cue."
+    },
+    {
+      "id": "event.room_vfx.rain",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.Events.SlipperyBridge",
+      "method": "OnRoomEnter",
+      "optional": true,
+      "note": "NEventRoom's VfxContainer gets NRainVfx.Create() (as the mirror). Recorded as its ui cue."
+    },
+    {
+      "id": "event.trial_portrait",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Events.Trial",
+      "method": "AddVfxAnchoredToPortrait",
+      "optional": true,
+      "note": "Trial.Accept: RemoveNodesOnPortrait, the accused's VFX on the portrait at (292, 68), SetPortrait(trial_started). The node and texture do not exist headless; recorded as an event_portrait cue."
+    },
+    {
+      "id": "blade.forge_vfx",
+      "action": "redirect",
+      "type": "MegaCrit.Sts2.Core.Commands.ForgeCmd",
+      "method": "PlayCombatRoomForgeVfx",
+      "optional": true,
+      "note": "The Sovereign Blade orbiting the player is a node the game finds under the creature (SovereignBlade.GetVfxNode); headless there is none, so every forge looked like a new blade. The adapter keeps which blades exist and records blade cues (forge, orbit) with the forge / refine sound."
+    },
+    {
+      "id": "blade.play",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Cards.SovereignBlade",
+      "method": "OnPlay",
+      "optional": true,
+      "note": "The play's target, for the blade's attack (blade.attack_node)."
+    },
+    {
+      "id": "blade.attack_node",
+      "action": "replace_calls",
+      "type": "MegaCrit.Sts2.Core.Models.Cards.SovereignBlade",
+      "method": "GetVfxNode",
+      "in_types": [ "MegaCrit.Sts2.Core.Models.Cards.SovereignBlade::OnPlay" ],
+      "optional": true,
+      "note": "SovereignBlade.OnPlay's BeforeDamage: the blade (vfxNode.Attack) flies at the target. Recorded as a blade attack cue; the call still finds no node."
+    },
+    {
+      "id": "blade.remove_node",
+      "action": "replace_calls",
+      "type": "MegaCrit.Sts2.Core.Models.Cards.SovereignBlade",
+      "method": "GetVfxNode",
+      "in_types": [ "MegaCrit.Sts2.Core.Models.Cards.SovereignBlade::RemoveSovereignBladeNode" ],
+      "optional": true,
+      "note": "The blade goes (RemoveSovereignBlade: exhausted, transformed). Recorded as a blade remove cue."
+    },
+    {
+      "id": "relic.flash",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.RelicModel",
+      "method": "Flash",
+      "params": ["IEnumerable`1"],
+      "note": "RelicModel.Flash(targets): the top bar's holder flashes for every relic (NRelicInventoryHolder subscribes to Flashed); the Player handler (OnRelicFlashed: the relic's sound, recorded, and an NRelicFlashVfx on each target, which TestMode's null VFX container skips) only for relics it subscribed (ShouldFlashOnPlayer, not melted: Maw Bank flashes in the top bar alone). Recorded as a relic_flash cue, its targets empty when the Player handler is not subscribed."
+    },
+    {
+      "id": "power.flashed",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.PowerModel",
+      "method": "Flash",
+      "optional": true,
+      "note": "PowerModel.Flash: only UI subscribers (NCreature's NPowerFlashVfx, NPower's icon particles). Recorded as a power_flash cue when the power would play its VFX."
+    },
+    {
+      "id": "rolling_boulder.turn_start",
+      "action": "redirect",
+      "type": "MegaCrit.Sts2.Core.Models.Powers.RollingBoulderPower",
+      "method": "AfterPlayerTurnStart",
+      "note": "RollingBoulderPower.AfterPlayerTurnStart: TestMode damages every hittable enemy at once; the game rolls NRollingBoulderVfx over them and damages each as it passes (its HitCreature signal). The hook plays that branch: the boulder's cue, then each enemy's own damage after a boulder_hit mark the client times by the boulder's path."
+    },
+    {
+      "id": "potion.add_failed",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Entities.Players.Player",
+      "method": "AddPotionInternal",
+      "note": "Player.AddPotionInternal: a potion that does not fit raises AddPotionFailed (unless silent), which NPotionContainer.PlayAddFailedAnim answers (the holders shake, the error backdrop flashes). Recorded as a potion_full cue."
+    },
+    {
+      "id": "power.pulse_start",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.PowerModel",
+      "method": "StartPulsing",
+      "note": "PowerModel.StartPulsing / StopPulsing: the PulsingStarted / PulsingStopped events NPower answers with its icon's pulse shader parameter (Escape Artist). Recorded as power_pulse cues."
+    },
+    {
+      "id": "power.pulse_stop",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.PowerModel",
+      "method": "StopPulsing",
+      "note": "See power.pulse_start."
+    },
+    {
+      "id": "power.removed",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Entities.Creatures.Creature",
+      "method": "RemovePowerInternal",
+      "optional": true,
+      "note": "Creature.RemovePowerInternal(power): the PowerRemoved event NCreature.OnPowerRemoved answers with NPowerRemovedVfx (the power's big icon, its title and 'wears off'). Recorded as a power_removed cue."
+    },
+    {
+      "id": "power.modified",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Entities.Creatures.Creature",
+      "method": "InvokePowerModified",
+      "optional": true,
+      "note": "Creature.InvokePowerModified(power, change, silent): the PowerIncreased event NCreature.OnPowerIncreased answers with NPowerAppliedVfx (the power's big icon and title) and the buff or debuff burst. Recorded as a power_vfx cue."
+    },
+    {
+      "id": "anim.trigger",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Commands.CreatureCmd",
+      "method": "TriggerAnim",
+      "optional": true,
+      "note": "Records a creature's animation trigger (Attack, Cast, Hit, ...) as it starts; the wait that ends TriggerAnim (CustomScaledWait) is recorded after it."
+    },
+    {
+      "id": "sfx.play",
+      "action": "redirect",
+      "type": "MegaCrit.Sts2.Core.Commands.SfxCmd",
+      "method": "Play",
+      "all_overloads": true,
+      "note": "Record sound commands skipped by NonInteractiveMode; preserve the ending-combat guard, volume and parameters."
+    },
+    {
+      "id": "sfx.loop",
+      "action": "redirect",
+      "type": "MegaCrit.Sts2.Core.Commands.SfxCmd",
+      "method": "PlayLoop",
+      "all_overloads": true
+    },
+    {
+      "id": "sfx.stop",
+      "action": "redirect",
+      "type": "MegaCrit.Sts2.Core.Commands.SfxCmd",
+      "method": "StopLoop",
+      "all_overloads": true
+    },
+    {
+      "id": "sfx.param",
+      "action": "redirect",
+      "type": "MegaCrit.Sts2.Core.Commands.SfxCmd",
+      "method": "SetParam"
+    },
+    {
+      "id": "sfx.damage",
+      "action": "redirect",
+      "type": "MegaCrit.Sts2.Core.Commands.SfxCmd",
+      "method": "PlayDamage"
+    },
+    {
+      "id": "sfx.death",
+      "action": "redirect",
+      "type": "MegaCrit.Sts2.Core.Commands.SfxCmd",
+      "method": "PlayDeath",
+      "all_overloads": true
+    },
+    {
+      "id": "orb.passive",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.OrbModel",
+      "method": "ActivatePassive"
+    },
+    {
+      "id": "orb.evoke",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.OrbModel",
+      "method": "ActivateEvoke"
+    },
+    {
+      "id": "cardselect.kind.choose_a_card",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Commands.CardSelectCmd",
+      "method": "FromChooseACardScreen",
+      "all_overloads": true,
+      "optional": true,
+      "note": "Labels the pending card_select with the screen the game would open and its prompt."
+    },
+    {
+      "id": "cardselect.kind.simple_grid",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Commands.CardSelectCmd",
+      "method": "FromSimpleGridForRewards",
+      "all_overloads": true,
+      "optional": true,
+      "note": "Labels the pending card_select with the screen the game would open and its prompt."
+    },
+    {
+      "id": "cardselect.kind.simple_grid",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Commands.CardSelectCmd",
+      "method": "FromSimpleGrid",
+      "all_overloads": true,
+      "optional": true,
+      "note": "Labels the pending card_select with the screen the game would open and its prompt."
+    },
+    {
+      "id": "cardselect.kind.combat_pile",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Commands.CardSelectCmd",
+      "method": "FromCombatPile",
+      "all_overloads": true,
+      "optional": true,
+      "note": "Labels the pending card_select with the screen the game would open and its prompt."
+    },
+    {
+      "id": "cardselect.kind.upgrade",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Commands.CardSelectCmd",
+      "method": "FromDeckForUpgrade",
+      "all_overloads": true,
+      "optional": true,
+      "note": "Labels the pending card_select with the screen the game would open and its prompt."
+    },
+    {
+      "id": "cardselect.kind.transform",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Commands.CardSelectCmd",
+      "method": "FromDeckForTransformation",
+      "all_overloads": true,
+      "optional": true,
+      "note": "Labels the pending card_select with the screen the game would open and its prompt."
+    },
+    {
+      "id": "cardselect.kind.enchant",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Commands.CardSelectCmd",
+      "method": "FromDeckForEnchantment",
+      "all_overloads": true,
+      "optional": true,
+      "note": "Labels the pending card_select with the screen the game would open and its prompt."
+    },
+    {
+      "id": "cardselect.kind.remove",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Commands.CardSelectCmd",
+      "method": "FromDeckForRemoval",
+      "all_overloads": true,
+      "optional": true,
+      "note": "Labels the pending card_select with the screen the game would open and its prompt."
+    },
+    {
+      "id": "cardselect.kind.deck",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Commands.CardSelectCmd",
+      "method": "FromDeckGeneric",
+      "all_overloads": true,
+      "optional": true,
+      "note": "Labels the pending card_select with the screen the game would open and its prompt."
+    },
+    {
+      "id": "cardselect.kind.hand",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Commands.CardSelectCmd",
+      "method": "FromHand",
+      "all_overloads": true,
+      "optional": true,
+      "note": "Labels the pending card_select with the screen the game would open and its prompt."
+    },
+    {
+      "id": "cardselect.kind.hand_upgrade",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Commands.CardSelectCmd",
+      "method": "FromHandForUpgrade",
+      "optional": true,
+      "note": "The hand's upgrade selection (NPlayerHand.Mode.UpgradeSelect, Armaments)."
+    },
+    {
+      "id": "cardselect.choose_bundle",
+      "action": "redirect",
+      "type": "MegaCrit.Sts2.Core.Commands.CardSelectCmd",
+      "method": "FromChooseABundleScreen",
+      "note": "Scroll Boxes bundle choice becomes a bundle_select decision."
+    },
+    {
+      "id": "neutralize.on_play",
+      "action": "redirect",
+      "type": "MegaCrit.Sts2.Core.Models.Cards.Neutralize",
+      "method": "OnPlay",
+      "enabled": false,
+      "note": "sts2-cli replaces Neutralize's effect because DamageCmd.Attack().Execute() NREd headless. That changes game behaviour, so it is off; enable only if the NRE reproduces, and then find its real cause."
+    },
+    {
+      "id": "mods.no_harmony.TryLoadMod",
+      "action": "return_default",
+      "type": "MegaCrit.Sts2.Core.Modding.ModManager",
+      "method": "TryLoadMod",
+      "all_overloads": true,
+      "optional": true,
+      "note": "Mods are not loaded on the console. These are the only game methods that use Harmony (0Harmony); without them the AOT builds do not compile Harmony and its embedded Mono.Cecil (~1.3 MB of code)."
+    },
+    {
+      "id": "mods.no_harmony.HandleAssemblyResolveFailure",
+      "action": "return_default",
+      "type": "MegaCrit.Sts2.Core.Modding.ModManager",
+      "method": "HandleAssemblyResolveFailure",
+      "all_overloads": true,
+      "optional": true,
+      "note": "Mods are not loaded on the console. These are the only game methods that use Harmony (0Harmony); without them the AOT builds do not compile Harmony and its embedded Mono.Cecil (~1.3 MB of code)."
+    },
+    {
+      "id": "mods.no_harmony.HasHarmonyPatches",
+      "action": "return_default",
+      "type": "MegaCrit.Sts2.Core.Modding.ModManager",
+      "method": "HasHarmonyPatches",
+      "all_overloads": true,
+      "optional": true,
+      "note": "Mods are not loaded on the console. These are the only game methods that use Harmony (0Harmony); without them the AOT builds do not compile Harmony and its embedded Mono.Cecil (~1.3 MB of code)."
+    },
+    {
+      "id": "testmode.game_flow.is_off",
+      "action": "replace_calls",
+      "type": "MegaCrit.Sts2.Core.TestSupport.TestMode",
+      "method": "get_IsOff",
+      "in_types": [
+        "MegaCrit.Sts2.Core.Models.ActModel::GetRandomList",
+        "MegaCrit.Sts2.Core.Entities.Merchant.MerchantPotionEntry",
+        "MegaCrit.Sts2.Core.Saves.SaveManager::IncrementNumReloads",
+        "MegaCrit.Sts2.Core.Runs.RunManager::ShouldApplyTutorialModifications",
+        "MegaCrit.Sts2.Core.Runs.RunManager::TryGetRoomTypeForTutorial",
+        "MegaCrit.Sts2.Core.Runs.RunManager::UpdatePlayerStatsInMapPointHistory",
+        "MegaCrit.Sts2.Core.Models.Relics.CallingBell::GenerateRewards",
+        "MegaCrit.Sts2.Core.Models.Relics.Cauldron::GenerateRewards",
+        "MegaCrit.Sts2.Core.Rooms.MerchantRoom::Exit"
+      ],
+      "note": "The adapter runs the game with TestMode on, and some rules depend on it: a new profile's first act is an undiscovered alternate act (ActModel.GetRandomList), shop potion prices vary by +/-5% (MerchantPotionEntry, a Shops RNG draw), bosses and encounters follow the discovery order and a first run's unknown rooms are events (RunManager's tutorial rules), the run history records HP and gold per floor and reloads are counted, Calling Bell offers a common, an uncommon and a rare relic and Cauldron random potions (TestMode: fixed test ones), and leaving a shop records what it had left in the run history (MerchantRoom.Exit). Runs that follow the game's own flow (start_game_run) see TestMode off at exactly these sites; other runs see the real value, unchanged."
+    },
+    {
+      "id": "testmode.game_flow.is_on",
+      "action": "replace_calls",
+      "type": "MegaCrit.Sts2.Core.TestSupport.TestMode",
+      "method": "get_IsOn",
+      "in_types": [
+        "MegaCrit.Sts2.Core.Models.ActModel::GetRandomList",
+        "MegaCrit.Sts2.Core.Entities.Merchant.MerchantPotionEntry",
+        "MegaCrit.Sts2.Core.Saves.SaveManager::IncrementNumReloads",
+        "MegaCrit.Sts2.Core.Runs.RunManager::ShouldApplyTutorialModifications",
+        "MegaCrit.Sts2.Core.Runs.RunManager::TryGetRoomTypeForTutorial",
+        "MegaCrit.Sts2.Core.Runs.RunManager::UpdatePlayerStatsInMapPointHistory",
+        "MegaCrit.Sts2.Core.Models.Relics.CallingBell::GenerateRewards",
+        "MegaCrit.Sts2.Core.Models.Relics.Cauldron::GenerateRewards",
+        "MegaCrit.Sts2.Core.Rooms.MerchantRoom::Exit"
+      ],
+      "note": "See testmode.game_flow.is_off."
+    },
+    {
+      "id": "vfx.non_combat",
+      "action": "redirect",
+      "type": "MegaCrit.Sts2.Core.Commands.VfxCmd",
+      "method": "PlayNonCombatVfx",
+      "note": "VfxCmd.PlayNonCombatVfx(container, position, path): an event's effect at a position in its room (Dense Vegetation, Jungle Maze); null in TestMode, which Dense Vegetation then sets a rotation on. Recorded as a ui cue (the path and the position); a stand-in Node2D comes back."
+    },
+    {
+      "id": "save.defer.progress",
+      "action": "defer",
+      "type": "MegaCrit.Sts2.Core.Saves.Managers.ProgressSaveManager",
+      "method": "SaveProgress",
+      "params": [],
+      "note": "The progress file (236 KB on a played profile: ToSerializable, ToJson, the write) made after the command's response, before the next command is read (Spire.Logic Deferred): a fight's last blow saved it before its response, the console's pause on that card. Any read, delete or rename of a save makes the queued ones first."
+    },
+    {
+      "id": "save.defer.run",
+      "action": "defer",
+      "type": "MegaCrit.Sts2.Core.Saves.Managers.RunSaveManager",
+      "method": "SaveRun",
+      "params": ["MegaCrit.Sts2.Core.Saves.SerializableRun", "System.Boolean"],
+      "note": "The run save's serialization and write (each room's entry, a fight's end) made after the response, as save.defer.progress; the game awaits it (SerializeAsync) and the snapshot (RunManager.ToSave) is taken at the call. Ahead of save.indicator, whose cue then still comes with the call."
+    },
+    {
+      "id": "save.indicator",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Saves.Managers.RunSaveManager",
+      "method": "SaveRun",
+      "params": ["MegaCrit.Sts2.Core.Saves.SerializableRun", "System.Boolean"],
+      "note": "RunSaveManager.SaveRun raises Saved, which NSaveIndicator.SavedGame answers (GAME_SAVED fades in and out in the top bar's corner). Recorded as a saved cue."
+    },
+    {
+      "id": "forge.preview",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Commands.ForgeCmd",
+      "method": "PreviewSovereignBlade",
+      "note": "ForgeCmd.PreviewSovereignBlade (after a Forge): NCardSmithVfx on each Sovereign Blade in the hand, and one showing the others before they fly back to their piles; no sound. It returns at once in TestMode. Recorded as a forge_preview cue."
+    },
+    {
+      "id": "foul_potion.on_use",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Potions.FoulPotion",
+      "method": "OnUse",
+      "note": "Foul Potion thrown at a merchant out of combat: NMerchantRoom.FoulPotionThrown (thank-yous, a foulPotion line, a rumble) or NFakeMerchant.FoulPotionThrown (its line before the fight), with vfx_slime_impact at the merchant button (ShowPotionVfx). NRun.Instance is null headless, so the shop's never run. Recorded as a foul_potion cue."
+    },
+    {
+      "id": "parasol.purchase_everything",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Relics.LordsParasol",
+      "method": "PurchaseEverything",
+      "note": "Lord's Parasol at a shop buys every item one by one (cards, relics, potions, 0.25 s apart), then the card removal; the decision after it shows them all sold. Recorded as a shop_entry cue: the shop as entered, for the client to play the purchases on."
+    },
+    {
+      "id": "merchant.purchase_completed",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Entities.Merchant.MerchantEntry",
+      "method": "InvokePurchaseCompleted",
+      "note": "MerchantEntry.InvokePurchaseCompleted: NMerchantInventory.OnPurchaseCompleted animates the slot (a card to the deck, a relic or potion to the top bar). Recorded as a merchant_purchase cue (kind, index), auto when no buy command made it (Lord's Parasol)."
+    },
+    {
+      "id": "fiend_fire.on_play",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Cards.FiendFire",
+      "method": "OnPlay",
+      "note": "Fiend Fire's hits each make an NGroundFireVfx 0.1 bigger than the last, from 0.8 (its Scale set in the BeforeDamage lambda). The hook starts the count; the 'ui' hook adds each fire's scale to its cue while the card is in the play pile."
+    },
+    {
+      "id": "test_subject.set_color",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Monsters.TestSubject",
+      "method": "SetColor",
+      "note": "TestSubject.SetColor(color): its %CanvasGroup's self modulate (half transparent while Intangible, white again after; the revives), a Godot call on its special node. Recorded as a CanvasItem.SetSelfModulate cue on that node."
+    },
+    {
+      "id": "aim.torch_head_amalgam.soul_beam",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Monsters.TorchHeadAmalgam",
+      "method": "SoulBeamMove",
+      "note": "See aim.bowlbug_silk.spit: Soul Beam's Visuals/LaserControlBone 400 * Visuals.Scale.X past the first target (or 3000 to the left without one)."
+    },
+    {
+      "id": "aim.bowlbug_silk.spit",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Monsters.BowlbugSilk",
+      "method": "SpitMove",
+      "note": "The move aims a node of the monster's (a bone the attack's animation follows, a spit target) at its target before it plays: a Godot position the game sets in a TestMode-off branch (the Thieving Hopper's on a null node headless). Recorded as a SpecialNode cue (Hooks.InstallPresentation)."
+    },
+    {
+      "id": "aim.bygone_effigy.slash",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Monsters.BygoneEffigy",
+      "method": "SlashMove",
+      "note": "See aim.bowlbug_silk.spit."
+    },
+    {
+      "id": "aim.kin_follower.boomerang",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Monsters.KinFollower",
+      "method": "BoomerangMove",
+      "note": "See aim.bowlbug_silk.spit."
+    },
+    {
+      "id": "aim.leaf_slime_m.sticky_shot",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Monsters.LeafSlimeM",
+      "method": "StickyShotMove",
+      "note": "See aim.bowlbug_silk.spit."
+    },
+    {
+      "id": "aim.twig_slime_m.sticky_shot",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Monsters.TwigSlimeM",
+      "method": "StickyShotMove",
+      "note": "See aim.bowlbug_silk.spit."
+    },
+    {
+      "id": "aim.magi_knight.magic_bomb",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Monsters.MagiKnight",
+      "method": "MagicBombMove",
+      "note": "See aim.bowlbug_silk.spit."
+    },
+    {
+      "id": "aim.slumbering_beetle.rollout",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Monsters.SlumberingBeetle",
+      "method": "RolloutMove",
+      "note": "See aim.bowlbug_silk.spit."
+    },
+    {
+      "id": "aim.tunneler.below",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Monsters.Tunneler",
+      "method": "BelowMove",
+      "note": "See aim.bowlbug_silk.spit."
+    },
+    {
+      "id": "aim.thieving_hopper.thievery",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Monsters.ThievingHopper",
+      "method": "ThieveryMove",
+      "note": "See aim.bowlbug_silk.spit."
+    },
+    {
+      "id": "aim.fuzzy_wurm_crawler.acid_goop",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Monsters.FuzzyWurmCrawler",
+      "method": "AcidGoop",
+      "note": "See aim.bowlbug_silk.spit."
+    },
+    {
+      "id": "torch_head.die_to_doom",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Monsters.TorchHeadAmalgam",
+      "method": "OnDieToDoom",
+      "note": "Killed by Doom, the Torch Head Amalgam's torches' lights go out (SetVisible(false) on its special nodes, TestMode off): recorded as CanvasItem.SetVisible cues."
+    },
+    {
+      "id": "bot_fall.guardbot",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Monsters.Guardbot",
+      "method": "AfterAddedToRoom",
+      "note": "FabricatorNormal.SetBotFallPosition (TestMode off): the bot's Visuals/FallControl is placed so its fall in starts above the room. Recorded as a SpecialNode.BotFall cue."
+    },
+    {
+      "id": "bot_fall.noisebot",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Monsters.Noisebot",
+      "method": "AfterAddedToRoom",
+      "note": "See bot_fall.guardbot."
+    },
+    {
+      "id": "bot_fall.stabbot",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Monsters.Stabbot",
+      "method": "AfterAddedToRoom",
+      "note": "See bot_fall.guardbot."
+    },
+    {
+      "id": "bot_fall.zapbot",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Monsters.Zapbot",
+      "method": "AfterAddedToRoom",
+      "note": "See bot_fall.guardbot."
+    },
+    {
+      "id": "vantom.scale_to",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Monsters.Vantom",
+      "method": "ScaleTo",
+      "note": "Vantom.ScaleTo (ShrinkPower): its Visuals/ScalingBone node's scale tween (a Godot tween, nothing headless). Recorded as a SpecialNode.ScaleTo cue."
+    },
+    {
+      "id": "surrounded.face",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Powers.SurroundedPower",
+      "method": "FaceDirection",
+      "note": "SurroundedPower.FaceDirection flips the owner's and its pets' bodies and form effects (Godot scales, nothing headless) and sets the kaiser_crab_direction music parameter. Recorded as NCreature.FaceDirection and UpdateMusicParameter cues."
+    },
+    {
+      "id": "osty.fade_in",
+      "action": "replace_calls",
+      "type": "Godot.Node",
+      "method": "CreateTween",
+      "in_types": [
+        "MegaCrit.Sts2.Core.Commands.OstyCmd::Summon"
+      ],
+      "note": "OstyCmd.Summon fades a new Osty's node in from transparent (0.35 s after 0.1 s, a tween on the node). The tween is a stub headless; the hook records an NCreature.FadeIn cue and returns one."
+    },
+    {
+      "id": "creature.escape",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Commands.CreatureCmd",
+      "method": "Escape",
+      "note": "CreatureCmd.Escape takes the creature's node out of the room and hides it (no death animation). Recorded as an escape cue, so its despawn is not shown as a death."
+    },
+    {
+      "id": "vfx.at_position",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Commands.VfxCmd",
+      "method": "PlayVfx",
+      "optional": true,
+      "note": "VfxCmd.PlayVfx(position, path, container) returns at once in test mode. Recorded as a vfx cue when the position is a creature's (Hand of Greed's coins at its target's VfxSpawnPosition)."
+    },
+    {
+      "id": "testmode.nightmare.is_off",
+      "action": "replace_calls",
+      "type": "MegaCrit.Sts2.Core.TestSupport.TestMode",
+      "method": "get_IsOff",
+      "in_types": [
+        "MegaCrit.Sts2.Core.Models.Cards.Nightmare::OnPlay"
+      ],
+      "note": "Nightmare.OnPlay's TestMode-off branch adds a vignette and the hands to NGame's run node (out of reach headless). The hook records them as cues with the branch's CustomScaledWait(0.1, 0.25) and reads TestMode as on."
+    },
+    {
+      "id": "testmode.doll_room.is_off",
+      "action": "replace_calls",
+      "type": "MegaCrit.Sts2.Core.TestSupport.TestMode",
+      "method": "get_IsOff",
+      "in_types": [
+        "MegaCrit.Sts2.Core.Models.Events.DollRoom::BeforeEventStarted"
+      ],
+      "note": "DollRoom.BeforeEventStarted's ambience: TestMode reads off, so the game plays it (NDebugAudioManager.Play: a recorded ui cue with a handle) and keeps the handle; StopAudio stops it when a doll is taken or the event ends."
+    },
+    {
+      "id": "sandpit.applied",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Powers.SandpitPower",
+      "method": "AfterApplied",
+      "note": "SandpitPower (The Insatiable) moves its target towards the owner as it counts down, from where the target stood when it was applied (Godot positions, TestMode on: nothing). Recorded as Sandpit.Begin, Sandpit.Update (with the tween's 0.25 s) and Sandpit.Pull cues."
+    },
+    {
+      "id": "sandpit.update_positions",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Powers.SandpitPower",
+      "method": "UpdateCreaturePositions",
+      "note": "See sandpit.applied."
+    },
+    {
+      "id": "sandpit.removed",
+      "action": "call_before",
+      "type": "MegaCrit.Sts2.Core.Models.Powers.SandpitPower",
+      "method": "AfterRemoved",
+      "note": "See sandpit.applied: AfterRemoved's pull and the bodies it hides, played at its TestMode-off reads (testmode.sandpit_removed.is_off)."
+    },
+    {
+      "id": "testmode.sandpit_removed.is_off",
+      "action": "replace_calls",
+      "type": "MegaCrit.Sts2.Core.TestSupport.TestMode",
+      "method": "get_IsOff",
+      "in_types": [
+        "MegaCrit.Sts2.Core.Models.Powers.SandpitPower::AfterRemoved"
+      ],
+      "note": "SandpitPower.AfterRemoved's TestMode-off reads: the first pulls everyone it holds in, each later one hides one of their bodies (cues queued by sandpit.removed); TestMode reads on."
+    },
+    {
+      "id": "attack.hit_vfx_node",
+      "action": "replace_calls",
+      "type": "MegaCrit.Sts2.Core.Commands.Builders.AttackCommand",
+      "method": "WithHitVfxNode",
+      "note": "AttackCommand's custom hit effects (WithHitVfxNode). A lambda's Create call is redirected like any UI call, but a UI method bound directly as the delegate (WithHitVfxNode(NBigSlashVfx.Create): Sovereign Blade, Grand Finale, Gunk Up, the Wrigglers) would run its stripped body. The hook registers the delegate wrapped: such a method's call is recorded instead."
+    },
+    {
+      "id": "attack.attacker_vfx_node",
+      "action": "replace_calls",
+      "type": "MegaCrit.Sts2.Core.Commands.Builders.AttackCommand",
+      "method": "WithAttackerFx",
+      "params": [
+        "Func`1"
+      ],
+      "optional": true,
+      "note": "See attack.hit_vfx_node: the attacker's custom effects (WithAttackerFx(Func<Node2D>))."
+    },
+    {
+      "id": "card.randomize_cost.confused",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.Powers.ConfusedPower",
+      "method": "AfterCardDrawn",
+      "note": "A card whose cost is randomized in the hand (Confused, Slither, Snecko Oil) rolls its cost (NCard.PlayRandomizeCostAnim, through NCard.FindOnTable: null headless, so the call is skipped). Recorded as a card_randomize_cost cue."
+    },
+    {
+      "id": "card.randomize_cost.slither",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.Enchantments.Slither",
+      "method": "AfterCardDrawn",
+      "note": "See card.randomize_cost.confused."
+    },
+    {
+      "id": "card.randomize_cost.snecko_oil",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.Potions.SneckoOil",
+      "method": "OnUse",
+      "note": "See card.randomize_cost.confused."
+    },
+    {
+      "id": "card.flash.set_BaseReplayCount",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.CardModel",
+      "method": "set_BaseReplayCount",
+      "note": "A hand card flashes when its cost, star cost, keywords, replays, affliction or upgrade change (NHandCardHolder.Flash on the card's EnergyCostChanged, StarCostChanged, KeywordsChanged, ReplayCountChanged, AfflictionChanged and Upgraded events, raised by these methods). Recorded as a card_flash cue for a card in the hand."
+    },
+    {
+      "id": "card.flash.set_BaseStarCost",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.CardModel",
+      "method": "set_BaseStarCost",
+      "note": "See card.flash.set_BaseReplayCount."
+    },
+    {
+      "id": "card.flash.InvokeEnergyCostChanged",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.CardModel",
+      "method": "InvokeEnergyCostChanged",
+      "note": "See card.flash.set_BaseReplayCount."
+    },
+    {
+      "id": "card.flash.AddTemporaryStarCost",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.CardModel",
+      "method": "AddTemporaryStarCost",
+      "note": "See card.flash.set_BaseReplayCount."
+    },
+    {
+      "id": "card.flash.AddKeyword",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.CardModel",
+      "method": "AddKeyword",
+      "note": "See card.flash.set_BaseReplayCount."
+    },
+    {
+      "id": "card.flash.RemoveKeyword",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.CardModel",
+      "method": "RemoveKeyword",
+      "note": "See card.flash.set_BaseReplayCount."
+    },
+    {
+      "id": "card.flash.AfflictInternal",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.CardModel",
+      "method": "AfflictInternal",
+      "note": "See card.flash.set_BaseReplayCount."
+    },
+    {
+      "id": "card.flash.ClearAfflictionInternal",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.CardModel",
+      "method": "ClearAfflictionInternal",
+      "note": "See card.flash.set_BaseReplayCount."
+    },
+    {
+      "id": "card.flash.UpgradeInternal",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.CardModel",
+      "method": "UpgradeInternal",
+      "note": "See card.flash.set_BaseReplayCount."
+    },
+    {
+      "id": "card.flash.DowngradeInternal",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.CardModel",
+      "method": "DowngradeInternal",
+      "note": "See card.flash.set_BaseReplayCount."
+    },
+    {
+      "id": "neow.hp_lerp",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Models.AncientEventModel",
+      "method": "BeforeEventStarted",
+      "note": "Neow heals the player from 0 and the top bar's HP counts up (NTopBarHp.LerpAtNeow through NRun.Instance.GlobalUi, null headless). Recorded as that call."
+    },
+    {
+      "id": "spine.access.get_state",
+      "action": "replace_calls",
+      "type": "MegaCrit.Sts2.Core.Bindings.MegaSpine.MegaSprite",
+      "method": "GetAnimationState",
+      "in_types": [
+        "MegaCrit.Sts2.Core.Bindings.MegaSpine.SpineAnimationAccess"
+      ],
+      "optional": true,
+      "note": "SpineAnimationAccess (NCreature.SpineAnimation) is a struct in the UI's namespace: the redirect leaves its methods alone, and they call MegaSprite / MegaAnimationState inside that namespace, which the redirect does not rewrite either. Its calls on the creature's stand-in sprite go to the 'ui' hook here (recorded, answered)."
+    },
+    {
+      "id": "spine.access.set_animation",
+      "action": "replace_calls",
+      "type": "MegaCrit.Sts2.Core.Bindings.MegaSpine.MegaAnimationState",
+      "method": "SetAnimation",
+      "in_types": [
+        "MegaCrit.Sts2.Core.Bindings.MegaSpine.SpineAnimationAccess"
+      ],
+      "optional": true,
+      "note": "See spine.access.get_state."
+    },
+    {
+      "id": "spine.access.add_animation",
+      "action": "replace_calls",
+      "type": "MegaCrit.Sts2.Core.Bindings.MegaSpine.MegaAnimationState",
+      "method": "AddAnimation",
+      "in_types": [
+        "MegaCrit.Sts2.Core.Bindings.MegaSpine.SpineAnimationAccess"
+      ],
+      "optional": true,
+      "note": "See spine.access.get_state."
+    },
+    {
+      "id": "spine.access.get_current",
+      "action": "replace_calls",
+      "type": "MegaCrit.Sts2.Core.Bindings.MegaSpine.MegaAnimationState",
+      "method": "GetCurrent",
+      "in_types": [
+        "MegaCrit.Sts2.Core.Bindings.MegaSpine.SpineAnimationAccess"
+      ],
+      "optional": true,
+      "note": "See spine.access.get_state."
+    },
+    {
+      "id": "spine.access.current_name",
+      "action": "replace_calls",
+      "type": "MegaCrit.Sts2.Core.Bindings.MegaSpine.MegaAnimationState",
+      "method": "GetCurrentAnimationName",
+      "in_types": [
+        "MegaCrit.Sts2.Core.Bindings.MegaSpine.SpineAnimationAccess"
+      ],
+      "optional": true,
+      "note": "See spine.access.get_state."
+    },
+    {
+      "id": "spine.access.current_duration",
+      "action": "replace_calls",
+      "type": "MegaCrit.Sts2.Core.Bindings.MegaSpine.MegaAnimationState",
+      "method": "GetCurrentAnimationDuration",
+      "in_types": [
+        "MegaCrit.Sts2.Core.Bindings.MegaSpine.SpineAnimationAccess"
+      ],
+      "optional": true,
+      "note": "See spine.access.get_state."
+    },
+    {
+      "id": "spine.access.time_scale",
+      "action": "replace_calls",
+      "type": "MegaCrit.Sts2.Core.Bindings.MegaSpine.MegaAnimationState",
+      "method": "SetTimeScale",
+      "in_types": [
+        "MegaCrit.Sts2.Core.Bindings.MegaSpine.SpineAnimationAccess"
+      ],
+      "optional": true,
+      "note": "See spine.access.get_state."
+    },
+    {
+      "id": "vfx.side_center_floor",
+      "action": "replace_calls",
+      "type": "MegaCrit.Sts2.Core.Commands.VfxCmd",
+      "method": "GetSideCenterFloor",
+      "in_types": [
+        "MegaCrit.Sts2.Core.Models.Cards.EndOfDays"
+      ],
+      "note": "VfxCmd.GetSideCenterFloor is null in TestMode, and End of Days makes its NLargeMagicMissileVfx (and waits its WaitTime) only with a position. Answered with a position the client resolves as the game computes it (eN@side_floor: the side's hittable creatures' mean bottom x, their lowest bottom)."
+    },
+    {
+      "id": "vfx.side_center",
+      "action": "replace_calls",
+      "type": "MegaCrit.Sts2.Core.Commands.VfxCmd",
+      "method": "GetSideCenter",
+      "in_types": [
+        "MegaCrit.Sts2.Core.Models.Monsters.MechaKnight"
+      ],
+      "note": "VfxCmd.GetSideCenter is null in TestMode; the Mecha Knight's hit effects take its .Value (an exception once they run). Answered with the side's first creature's centre, encoded as the stand-ins' positions are, so the effect is recorded at it."
+    },
+    {
+      "id": "testmode.presentation.is_off",
+      "action": "replace_calls",
+      "type": "MegaCrit.Sts2.Core.TestSupport.TestMode",
+      "method": "get_IsOff",
+      "in_types": [
+        "MegaCrit.Sts2.Core.Models.PotionModel::OnUseWrapper",
+        "MegaCrit.Sts2.Core.Commands.CreatureCmd::Heal",
+        "MegaCrit.Sts2.Core.Models.Monsters.Myte::ToxicMove",
+        "MegaCrit.Sts2.Core.Models.Monsters.SnappingJaxfruit::EnergyOrb",
+        "MegaCrit.Sts2.Core.Models.Monsters.Flyconid::VulnerableSporesMove",
+        "MegaCrit.Sts2.Core.Models.Monsters.Flyconid::FrailSporesMove",
+        "MegaCrit.Sts2.Core.Models.Monsters.Tunneler::BelowMove",
+        "MegaCrit.Sts2.Core.Models.Monsters.Vantom::PrepareMove",
+        "MegaCrit.Sts2.Core.Models.Monsters.Vantom::InkBlotMove",
+        "MegaCrit.Sts2.Core.Models.Monsters.Vantom::InkyLanceMove",
+        "MegaCrit.Sts2.Core.Models.Monsters.Vantom::DismemberMove",
+        "MegaCrit.Sts2.Core.Models.Monsters.WaterfallGiant::IncrementBuildUpAnimationTrack",
+        "MegaCrit.Sts2.Core.Models.Monsters.BygoneEffigy::WakeMove",
+        "MegaCrit.Sts2.Core.Models.Powers.InfestedPower::RevealWrigglersAfterDeathAnim",
+        "MegaCrit.Sts2.Core.Models.Cards.BouncingFlask::OnPlay",
+        "MegaCrit.Sts2.Core.Models.Cards.HandOfGreed::OnPlay",
+        "MegaCrit.Sts2.Core.Models.Relics.LordsParasol::PurchaseEverything"
+      ],
+      "note": "Presentation the game skips in TestMode, with no effect on the rules: the potion thrown from the player to its target (NItemThrowVfx, then a 0.5 s wait), the rest site's healing cross, and the monsters' calls on their special nodes (the Myte's and Snapping Jaxfruit's targets, the Flyconid's spore kind); the Tunneler's attack from below (sound, animation, 1 s), Vantom's charge-ups (waits, sounds, its track-1 animations, the music's progress), the Waterfall Giant's build-up (music, ambience, track-1 animation; its PressureBuildupIdx only decides whether its body fades after death), the elites' second-phase music (Bygone Effigy, Infested), Bouncing Flask's throws and splashes (0.5 s each), Hand of Greed's target position for its coins. TestMode reads off there in every run, so it reaches the steps as cues (the UI calls stay redirected)."
+    },
+    {
+      "id": "vfx.scene_at_screen",
+      "action": "replace_calls",
+      "type": "MegaCrit.Sts2.Core.Assets.AssetCache",
+      "method": "GetScene",
+      "in_types": [
+        "MegaCrit.Sts2.Core.Models.Monsters.DecimillipedeSegment::AnimSegmentsAttack"
+      ],
+      "note": "DecimillipedeSegment.AnimSegmentsAttack plays its rocks the way VfxCmd.PlayFullScreenInCombat does (the scene at the screen's centre in the combat VFX container), written out in the move. The scene lookup becomes the same 'vfx at screen' cue; it returns null as the asset cache does headless."
+    },
+    {
+      "id": "testmode.presentation.is_on",
+      "action": "replace_calls",
+      "type": "MegaCrit.Sts2.Core.TestSupport.TestMode",
+      "method": "get_IsOn",
+      "in_types": [
+        "MegaCrit.Sts2.Core.Entities.Creatures.Creature::GetCreatureNode",
+        "MegaCrit.Sts2.Core.Entities.Creatures.Creature::GetVfxContainer",
+        "MegaCrit.Sts2.Core.Entities.Creatures.Creature::GetBackVfxContainer",
+        "MegaCrit.Sts2.Core.Models.Monsters.DecimillipedeSegment::AnimSegmentsAttack",
+        "MegaCrit.Sts2.Core.Models.Powers.SandpitPower::AfterPowerAmountChanged"
+      ],
+      "note": "Creature.GetCreatureNode returns null in TestMode; in every run here it reaches the UI stand-ins (NCombatRoom.GetCreatureNode, NBestiary.GetCreatureNode), so the monsters' calls on their creature nodes become cues. Creature.GetVfxContainer / GetBackVfxContainer likewise answer the room's stand-in containers: the game writes container?.AddChildSafely(X.Create(...)), whose effect is not even made when the container is null (the block spark and Blocked text, heal numbers, every attack's custom hit effect: Shiv, Claw, Perfected Strike, ...). DecimillipedeSegment.AnimSegmentsAttack: the segments' AttackShake (special nodes) and the rocks scene (its asset is null headless, so nothing is made in the logic) before a 0.5 s wait. Presentation only: the nodes are stand-ins whose calls are redirected."
+    },
+    {
+      "id": "run.ended",
+      "action": "call_after",
+      "type": "MegaCrit.Sts2.Core.Runs.RunManager",
+      "method": "OnEnded",
+      "note": "Records how the run ended (RunManager.OnEnded: progress, history, epochs). WinRun calls it at the end of The Architect and then kills the player, so the adapter needs the outcome to report a victory."
+    },
+    {
+      "id": "metrics.UploadRunMetrics",
+      "action": "return_default",
+      "type": "MegaCrit.Sts2.Core.Runs.Metrics.MetricUtilities",
+      "method": "UploadRunMetrics",
+      "all_overloads": true,
+      "optional": true,
+      "note": "Run metrics go to Mega Crit's server from the PC game only; nothing is sent from here."
+    },
+    {
+      "id": "metrics.UploadAchievementMetric",
+      "action": "return_default",
+      "type": "MegaCrit.Sts2.Core.Runs.Metrics.MetricUtilities",
+      "method": "UploadAchievementMetric",
+      "all_overloads": true,
+      "optional": true,
+      "note": "No metrics upload."
+    },
+    {
+      "id": "metrics.UploadEpochMetric",
+      "action": "return_default",
+      "type": "MegaCrit.Sts2.Core.Runs.Metrics.MetricUtilities",
+      "method": "UploadEpochMetric",
+      "all_overloads": true,
+      "optional": true,
+      "note": "No metrics upload (SaveManager.RevealEpoch calls it)."
+    },
+    {
+      "id": "metrics.UploadSettingsMetric",
+      "action": "return_default",
+      "type": "MegaCrit.Sts2.Core.Runs.Metrics.MetricUtilities",
+      "method": "UploadSettingsMetric",
+      "all_overloads": true,
+      "optional": true,
+      "note": "No metrics upload."
+    },
+    {
+      "id": "daily.UploadScore",
+      "action": "return_completed_task",
+      "type": "MegaCrit.Sts2.Core.Daily.DailyRunUtility",
+      "method": "UploadScore",
+      "all_overloads": true,
+      "optional": true,
+      "note": "No leaderboard upload."
+    },
+    {
+      "id": "debug.invincible",
+      "action": "replace_calls",
+      "type": "MegaCrit.Sts2.Core.Entities.Creatures.Creature",
+      "method": "LoseHpInternal",
+      "in_types": [
+        "MegaCrit.Sts2.Core.Commands.CreatureCmd::Damage"
+      ],
+      "note": "The debug option SPIRE_INVINCIBLE (spire360.ini): the player keeps their HP through damage, the hit itself as usual (DebugOptions.cs). Off, the call is the original's."
+    },
+    {
+      "id": "debug.invincible_kill",
+      "action": "replace_calls",
+      "type": "MegaCrit.Sts2.Core.Commands.CreatureCmd",
+      "method": "Kill",
+      "params": ["MegaCrit.Sts2.Core.Entities.Creatures.Creature", "System.Boolean"],
+      "in_types": [
+        "MegaCrit.Sts2.Core.Models.Powers.DoomPower",
+        "MegaCrit.Sts2.Core.Models.Powers.SandpitPower",
+        "MegaCrit.Sts2.Core.Models.Powers.TheGambitPower",
+        "MegaCrit.Sts2.Core.Models.Events.TabletOfTruth"
+      ],
+      "note": "SPIRE_INVINCIBLE also keeps the player from the kills that are not damage (Doom, The Insatiable's Sandpit, The Gambit, Tablet of Truth); Give Up and a won run still kill (RunManager, not patched). Off, the call is the original's."
+    }
+  ]
+}

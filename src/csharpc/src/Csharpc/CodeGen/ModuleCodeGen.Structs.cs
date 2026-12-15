@@ -1,0 +1,708 @@
+using System.Reflection;
+using Csharpc.Llvm;
+using Microsoft.CodeAnalysis;
+
+namespace Csharpc.CodeGen;
+
+/// <summary>Layout of a user-defined struct: a named LLVM struct of storage types, no header.</summary>
+public sealed class StructLayout
+{
+    public required INamedTypeSymbol Type { get; init; }
+    public required LLVMTypeRef LlvmType { get; init; }
+    public Dictionary<IFieldSymbol, uint> FieldIndex { get; } = new(SymbolEqualityComparer.Default);
+    /// <summary>
+    /// Layouts LLVM's struct types can't express (overlapping explicit fields, Pack below a field's
+    /// alignment): the body is opaque bytes and each field lives at this byte offset (ModuleCodeGen.ByteOffsetLayout).
+    /// </summary>
+    public Dictionary<IFieldSymbol, uint>? ByteOffset { get; set; }
+    /// <summary>Method table used only when the struct is boxed (created lazily).</summary>
+    public LLVMValueRef MethodTable { get; set; }
+    /// <summary>Generated ValueType.Equals / GetHashCode on the unboxed value (ModuleCodeGen.StructEquality.cs).</summary>
+    public LoweredFunction? DefaultEquals { get; set; }
+    public LoweredFunction? DefaultHash { get; set; }
+}
+
+public sealed partial class ModuleCodeGen
+{
+    private readonly Dictionary<INamedTypeSymbol, StructLayout> _structs = new(SymbolEqualityComparer.Default);
+
+    private LLVMTypeRef? ResolveStructType(INamedTypeSymbol type)
+    {
+        type = CoreLib.TryMap(type) ?? type; // e.g. KeyValuePair<K,V>, List<T>.Enumerator -> corelib structs
+        return IsUserType(type) && type.TypeKind == TypeKind.Struct ? GetStructLayout(type).LlvmType : null;
+    }
+
+    public StructLayout GetStructLayout(INamedTypeSymbol type)
+    {
+        type = TypeSubstitution.EraseTupleNames(CoreLib.TryMap(type) ?? type, Compilation);
+        // Generic structs are laid out per instantiation (the constructed type's fields are substituted).
+        if (!TypeSubstitution.IsGenericContext(type)) type = type.OriginalDefinition;
+        if (_structs.TryGetValue(type, out var existing)) return existing;
+        if (TypeSubstitution.IsOpen(type)) throw CompileError.Unsupported($"open generic struct '{type}'", type);
+        if (SharedGenerics && SharedGenericsInfo.Active
+            && SharedGenericsInfo.CanonicalizeArguments(type) is { } canonical
+            && !SymbolEqualityComparer.Default.Equals(canonical, type))
+            return BuildOrForget(_structs, type, t => BuildSharedStructLayout(t, canonical));
+        return BuildOrForget(_structs, type, BuildStructLayout);
+    }
+
+    private StructLayout BuildSharedStructLayout(INamedTypeSymbol exact, INamedTypeSymbol canonical)
+    {
+        var canonicalLayout = GetStructLayout(canonical);
+        var layout = new StructLayout { Type = exact, LlvmType = canonicalLayout.LlvmType };
+        _structs[exact] = layout;
+        if (canonicalLayout.ByteOffset is { } canonicalOffsets)
+        {
+            var offsets = new Dictionary<IFieldSymbol, uint>(SymbolEqualityComparer.Default);
+            foreach (var field in InstanceFields(exact))
+            {
+                var offset = canonicalOffsets[field.OriginalDefinition];
+                offsets[field] = offset;
+                offsets[field.OriginalDefinition] = offset;
+            }
+            layout.ByteOffset = offsets;
+            return layout;
+        }
+        foreach (var field in InstanceFields(exact))
+        {
+            var index = canonicalLayout.FieldIndex[field.OriginalDefinition];
+            layout.FieldIndex[field] = index;
+            layout.FieldIndex[field.OriginalDefinition] = index;
+        }
+        return layout;
+    }
+
+    /// <summary>
+    /// Classes with explicit layouts ([FieldOffset] fields), Pack or Size: they change where fields live
+    /// in memory, which unsafe code and P/Invoke observe; csharpc lays class fields out sequentially, so
+    /// such a type would silently get a different layout. (Structs: BuildStructLayout.)
+    /// </summary>
+    internal static void RejectCustomLayout(INamedTypeSymbol type)
+    {
+        foreach (var a in type.GetAttributes())
+        {
+            if (a.AttributeClass?.ToDisplayString() != "System.Runtime.InteropServices.StructLayoutAttribute") continue;
+            var kind = a.ConstructorArguments.FirstOrDefault().Value;
+            if (kind is 2 /* LayoutKind.Explicit */ || a.NamedArguments.Any(n => n.Key is "Pack" or "Size"))
+                throw CompileError.Unsupported($"[StructLayout] with explicit layout, Pack or Size on '{type.Name}'", type);
+        }
+        if (type.GetMembers().OfType<IFieldSymbol>().FirstOrDefault(f => f.GetAttributes().Any(a =>
+                a.AttributeClass?.ToDisplayString() == "System.Runtime.InteropServices.FieldOffsetAttribute")) is { } offsetField)
+            throw CompileError.Unsupported($"[FieldOffset] on '{type.Name}.{offsetField.Name}'", offsetField);
+    }
+
+    private StructLayout BuildStructLayout(INamedTypeSymbol type)
+    {
+        // A struct may declare an explicit layout, Pack or Size that places every field exactly where the
+        // sequential layout does (Roslyn's ExtendedSpecialType: Explicit, Size = 1, one byte at offset 0):
+        // checked against the built layout below. Anything else is still refused.
+        var custom = CustomLayoutOf(type);
+
+        // Both repeat their element in memory; laid out as a single field they would silently shrink.
+        // [InlineArray(N)] structs from IL (the compiler's <>y__InlineArrayN<T> behind collection expressions
+        // and params spans) are N consecutive elements: IL reaches them only through the compiler's
+        // InlineArray* helpers (FunctionCodeGen.IlCalls.cs) and the field itself (element 0). C# source would
+        // also index them directly, which csharpc doesn't lower yet.
+        var inlineArray = type.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == "System.Runtime.CompilerServices.InlineArrayAttribute");
+        if (inlineArray is not null)
+        {
+            var fields = type.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic && !f.IsConst).ToList();
+            if (Il.OwnerOf(type) is null || custom is not null || fields.Count != 1
+                || inlineArray.ConstructorArguments is not [{ Value: int length }] || length <= 0)
+                throw CompileError.Unsupported($"[InlineArray] struct '{type.Name}'", type);
+            var arrayLayout = new StructLayout { Type = type, LlvmType = Llvm.NamedStruct("struct." + Mangler.MetadataName(type)) };
+            _structs[type] = arrayLayout;
+            arrayLayout.FieldIndex[fields[0]] = 0;
+            arrayLayout.FieldIndex[fields[0].OriginalDefinition] = 0;
+            LlvmContext.SetBody(arrayLayout.LlvmType, [LlvmContext.Array(FieldStorage(fields[0]), (uint)length)]);
+            return arrayLayout;
+        }
+        // Fixed-size buffers (`fixed ulong Acc[8]`) are laid out as the element array (below). In IL, the field
+        // is a compiler-generated `<Acc>e__FixedBuffer` struct (.size = 8 * 8, one element field), addressed
+        // through ldflda + FixedElementField + pointer arithmetic; in C# source, the field reference is the
+        // pointer to its first element (FunctionCodeGen.EmitValue) and indexing it is pointer arithmetic.
+        if (custom is { Explicit: false, Pack: 0, Size: > 0 } && Il.OwnerOf(type) is { } bufferOwner
+            && type.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "System.Runtime.CompilerServices.UnsafeValueTypeAttribute")
+            && InstanceFields(type).ToList() is [var element])
+        {
+            var storage = FieldStorage(element);
+            var size = (int)Types.Target.SizeOf(storage);
+            if (size == 0 || custom.Size % size != 0) throw custom.Rejection;
+            var bufferLayout = new StructLayout { Type = type, LlvmType = Llvm.NamedStruct("struct." + Mangler.MetadataName(type)) };
+            _structs[type] = bufferLayout;
+            bufferLayout.FieldIndex[element] = 0;
+            bufferLayout.FieldIndex[element.OriginalDefinition] = 0;
+            LlvmContext.SetBody(bufferLayout.LlvmType, [LlvmContext.Array(storage, (uint)(custom.Size / size))]);
+            return bufferLayout;
+        }
+
+        // Padding structs ([StructLayout(Explicit, Size = N)] with no fields, Internal.PaddingFor32 in the
+        // framework's concurrent collections): N bytes, so the fields around them keep their cache lines.
+        if (custom is { Pack: 0, Size: > 0 } && Il.OwnerOf(type) is not null && !InstanceFields(type).Any())
+        {
+            var paddingLayout = new StructLayout { Type = type, LlvmType = Llvm.NamedStruct("struct." + Mangler.MetadataName(type)) };
+            _structs[type] = paddingLayout;
+            LlvmContext.SetBody(paddingLayout.LlvmType, [LlvmContext.Array(Llvm.I8, (uint)custom.Size)]);
+            return paddingLayout;
+        }
+
+        // A union of primitives (Roslyn's RealParser.FloatUnion: an int and a float both at offset 0):
+        // every field is the first element, which has the largest field's type; fields are read and
+        // written through their address with their own type, and struct fields share one TBAA tag
+        // (MemoryFacts), so LLVM treats the overlapping accesses as aliasing.
+        if (custom is { Explicit: true, Pack: 0 } && InstanceFields(type).ToList() is { Count: >= 2 } unionFields
+            && unionFields.All(f => custom.Offsets.TryGetValue(f, out var o) && o == 0 && UnionMemberHoldsNoReferences(f.Type)))
+        {
+            var largest = unionFields.Select(FieldStorage).OrderByDescending(t => Types.Target.SizeOf(t)).ThenByDescending(t => Types.Target.AlignOf(t)).First();
+            if (custom.Size != 0 && (ulong)custom.Size != Types.Target.SizeOf(largest)) throw custom.Rejection;
+            var unionLayout = new StructLayout { Type = type, LlvmType = Llvm.NamedStruct("struct." + Mangler.MetadataName(type)) };
+            _structs[type] = unionLayout;
+            foreach (var f in unionFields)
+            {
+                unionLayout.FieldIndex[f] = 0;
+                unionLayout.FieldIndex[f.OriginalDefinition] = 0;
+            }
+            LlvmContext.SetBody(unionLayout.LlvmType, [largest]);
+            return unionLayout;
+        }
+
+        // LayoutKind.Auto, and any struct holding a reference (#603): the runtime's automatic layout, which ignores Pack and Size (measured
+        // with NativeAOT on x64 and arm64: a Size below or above the natural size leaves the layout and sizeof as without it).
+        if (custom is null or { Explicit: false } && (IsAutoLayout(type) || Optimizations.IsReferenceOrContainsReferences(type))
+            && AutomaticLayout(type) is { } automatic)
+            return automatic;
+        if (custom is not null && ByteOffsetLayout(type, custom) is { } bytesLayout) return bytesLayout;
+        // A Vector<T> field: 16 bytes aligned to 8 in .NET, which no LLVM vector type is (#586); placed by byte offset like the layouts above.
+        if (custom is null && InstanceFields(type).Any(f => IsNumericsVector(f.Type))
+            && ByteOffsetLayout(type, new CustomLayout(false, 0, 0, [], CompileError.Unsupported($"a struct holding Vector<T> and references, '{type}'", type))) is { } vectorLayout)
+            return vectorLayout;
+
+        // Explicit offsets that don't overlap (`[FieldOffset(0)] int A; [FieldOffset(8)] long B;`): the
+        // fields in offset order with byte padding between them (and up to Size), checked against LLVM's
+        // layout of the result; a field LLVM would align differently (an int at offset 2) is refused.
+        if (custom is { Explicit: true, Pack: 0 } && InstanceFields(type).ToList() is { Count: > 0 } explicitFields
+            && explicitFields.All(f => custom.Offsets.ContainsKey(f) && !f.IsFixedSizeBuffer))
+        {
+            var explicitLayout = new StructLayout { Type = type, LlvmType = Llvm.NamedStruct("struct." + Mangler.MetadataName(type)) };
+            _structs[type] = explicitLayout; // field types may mention other structs
+            List<LLVMTypeRef> parts = [];
+            List<(IFieldSymbol Field, int Offset)> placed = [];
+            ulong end = 0, align = 1;
+            foreach (var f in explicitFields.OrderBy(f => custom.Offsets[f]))
+            {
+                var offset = (ulong)custom.Offsets[f];
+                if (offset < end) throw custom.Rejection; // overlapping fields that aren't a union of primitives
+                if (offset > end) parts.Add(LlvmContext.Array(Llvm.I8, (uint)(offset - end)));
+                var storage = FieldStorage(f);
+                explicitLayout.FieldIndex[f] = (uint)parts.Count;
+                explicitLayout.FieldIndex[f.OriginalDefinition] = (uint)parts.Count;
+                placed.Add((f, (int)offset));
+                parts.Add(storage);
+                end = offset + Types.Target.SizeOf(storage);
+                align = Math.Max(align, Types.Target.AlignOf(storage));
+            }
+            // The CLR rounds an explicit layout up to its largest field's alignment; a larger Size adds bytes.
+            var size = Math.Max((end + align - 1) / align * align, (ulong)custom.Size);
+            if (size > end) parts.Add(LlvmContext.Array(Llvm.I8, (uint)(size - end)));
+            LlvmContext.SetBody(explicitLayout.LlvmType, [.. parts]);
+            if (Types.Target.SizeOf(explicitLayout.LlvmType) != size
+                || placed.Any(p => Types.Target.OffsetOf(explicitLayout.LlvmType, explicitLayout.FieldIndex[p.Field]) != (ulong)p.Offset))
+                throw custom.Rejection;
+            return explicitLayout;
+        }
+
+        var layout = new StructLayout { Type = type, LlvmType = Llvm.NamedStruct("struct." + Mangler.MetadataName(type)) };
+        _structs[type] = layout; // register first: field types may mention other structs
+
+        List<LLVMTypeRef> elements = [];
+        foreach (var f in type.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic && !f.IsConst))
+        {
+            layout.FieldIndex[f] = (uint)elements.Count;
+            layout.FieldIndex[f.OriginalDefinition] = (uint)elements.Count; // same index in every instantiation
+            elements.Add(f is { IsFixedSizeBuffer: true, Type: IPointerTypeSymbol bufferPointer }
+                ? LlvmContext.Array(Types.Storage(bufferPointer.PointedAtType), (uint)f.FixedSize)
+                : FieldStorage(f));
+        }
+        if (elements.Count == 0) elements.Add(Llvm.I8); // an empty struct still occupies a byte, as in the CLR
+        LlvmContext.SetBody(layout.LlvmType, [.. elements]);
+        if (custom is not null && !MatchesSequentialLayout(layout, custom)) throw custom.Rejection;
+        return layout;
+    }
+
+    /// <summary>
+    /// A union member csharpc can overlay: a primitive, or a struct (as csharpc stores it: the corelib's or the slice's type) with no reference
+    /// at any depth (TraceLogging's PropertyValue.Scalar overlays Guid, DateTimeOffset and decimal on the primitives).
+    /// </summary>
+    private bool UnionMemberHoldsNoReferences(ITypeSymbol type) =>
+        Optimizations.HoldsNoReferences(type)
+        || type is INamedTypeSymbol { TypeKind: TypeKind.Struct } && !Optimizations.IsReferenceOrContainsReferences(CoreLib.Map(type));
+
+    /// <summary>A struct's declared layout: [StructLayout]/[FieldOffset] in source, the ClassLayout and FieldLayout tables in IL.</summary>
+    private sealed record CustomLayout(bool Explicit, int Pack, int Size, Dictionary<IFieldSymbol, int> Offsets, CompileError Rejection);
+
+    private CustomLayout? CustomLayoutOf(INamedTypeSymbol type)
+    {
+        if (Il.OwnerOf(type) is { } owner)
+        {
+            var definition = owner.TypeDefinitionOf(type);
+            var layout = definition.GetLayout();
+            var isExplicit = (definition.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.ExplicitLayout;
+            var hasFields = InstanceFields(type).Any();
+            if (!isExplicit && layout.PackingSize == 0 && (layout.Size == 0 || (layout.Size == 1 && !hasFields))) return null;
+            var offsets = new Dictionary<IFieldSymbol, int>(SymbolEqualityComparer.Default);
+            if (isExplicit)
+                foreach (var f in InstanceFields(type)) offsets[f] = owner.FieldDefinitionOf(f).GetOffset();
+            return new CustomLayout(isExplicit, layout.PackingSize, layout.Size, offsets,
+                CompileError.Unsupported($"explicit layout, .pack or .size on '{type}' ({owner.Name}.dll)", type));
+        }
+        var attribute = type.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == "System.Runtime.InteropServices.StructLayoutAttribute");
+        var sourceExplicit = attribute?.ConstructorArguments.FirstOrDefault().Value is 2 /* LayoutKind.Explicit */;
+        int Named(string name) => attribute?.NamedArguments.FirstOrDefault(n => n.Key == name).Value.Value is int v ? v : 0;
+        var fieldOffsets = new Dictionary<IFieldSymbol, int>(SymbolEqualityComparer.Default);
+        foreach (var f in InstanceFields(type))
+            if (f.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == "System.Runtime.InteropServices.FieldOffsetAttribute")
+                    ?.ConstructorArguments.FirstOrDefault().Value is int offset)
+                fieldOffsets[f] = offset;
+        var (pack, size) = (Named("Pack"), Named("Size"));
+        if (!sourceExplicit && pack == 0 && size == 0 && fieldOffsets.Count == 0) return null;
+        var message = fieldOffsets.Count > 0 && !sourceExplicit
+            ? $"[FieldOffset] on '{type.Name}.{fieldOffsets.Keys.First().Name}'"
+            : $"[StructLayout] with explicit layout, Pack or Size on '{type.Name}'";
+        return new CustomLayout(sourceExplicit, pack, size, fieldOffsets, CompileError.Unsupported(message, type));
+    }
+
+    /// <summary>
+    /// Layouts of reference-free structs that LLVM struct types can't express — explicit fields that overlap
+    /// partially (Roslyn's DiaSymReader VariantStructure: a decimal at 0 over a long at 8), Pack below a
+    /// field's alignment (ImageDebugDirectory, Pack = 1), explicit offsets with a Pack (CodePages'
+    /// CodePageIndex) — placed exactly as the CLR places them: the body
+    /// is the struct's size in bytes behind an integer that carries its alignment, and every field is read
+    /// and written at its byte offset (FunctionCodeGen.FieldAddressOn). Null when the ordinary paths fit
+    /// (sequential, unions at offset 0, non-overlapping explicit offsets) or the layout needs references,
+    /// misaligned fields or fixed buffers, which stay refused.
+    /// </summary>
+    private StructLayout? ByteOffsetLayout(INamedTypeSymbol type, CustomLayout custom)
+    {
+        var fields = InstanceFields(type).ToList();
+        if (fields.Count == 0 || fields.Any(f => f.IsFixedSizeBuffer || Optimizations.IsReferenceOrContainsReferences(f.Type))) return null;
+        var target = Types.Target;
+        var storage = fields.ToDictionary(f => f, FieldStorage, SymbolEqualityComparer.Default);
+        ulong Align(IFieldSymbol f) => IsNumericsVector(f.Type) ? 8 : target.AlignOf(storage[f]);
+        var offsets = new Dictionary<IFieldSymbol, uint>(SymbolEqualityComparer.Default);
+        ulong end = 0, align = 1;
+        if (custom.Explicit)
+        {
+            if (!fields.All(custom.Offsets.ContainsKey)) return null;
+            var ordered = fields.OrderBy(f => custom.Offsets[f]).ToList();
+            bool overlaps = false;
+            for (int i = 1; i < ordered.Count; i++)
+                if ((ulong)custom.Offsets[ordered[i]] < (ulong)custom.Offsets[ordered[i - 1]] + target.SizeOf(storage[ordered[i - 1]])) overlaps = true;
+            // Without Pack, all at offset 0 is the union path and disjoint fields the explicit one; a Pack
+            // (System.Text.Encoding.CodePages' CodePageIndex, Pack = 2) lowers the struct's alignment.
+            if (custom.Pack == 0 && (!overlaps || fields.All(f => custom.Offsets[f] == 0))) return null;
+            foreach (var f in fields)
+            {
+                var offset = (ulong)custom.Offsets[f];
+                if (offset % Align(f) != 0) return null; // a misaligned field: refused
+                offsets[f] = (uint)offset;
+                end = Math.Max(end, offset + target.SizeOf(storage[f]));
+                align = Math.Max(align, custom.Pack == 0 ? Align(f) : Math.Min(Align(f), (ulong)custom.Pack));
+            }
+        }
+        else
+        {
+            // Sequential with Pack: each field at the next multiple of min(its alignment, Pack) (ECMA-335 II.10.7); without one, its alignment.
+            var vectors = custom.Pack == 0 && fields.Any(f => IsNumericsVector(f.Type));
+            if (!vectors && (custom.Pack == 0 || fields.All(f => target.AlignOf(storage[f]) <= (ulong)custom.Pack))) return null;
+            foreach (var f in fields)
+            {
+                var fieldAlign = custom.Pack == 0 ? Align(f) : Math.Min(Align(f), (ulong)custom.Pack);
+                end = (end + fieldAlign - 1) / fieldAlign * fieldAlign;
+                offsets[f] = (uint)end;
+                end += target.SizeOf(storage[f]);
+                align = Math.Max(align, fieldAlign);
+            }
+        }
+        var size = Math.Max((end + align - 1) / align * align, (ulong)custom.Size);
+        if (size % align != 0) return null;
+        var carrier = Llvm.IntTypeOf((int)(align * 8));
+        var layout = new StructLayout { Type = type, LlvmType = Llvm.NamedStruct("struct." + Mangler.MetadataName(type)), ByteOffset = offsets };
+        foreach (var (f, offset) in offsets.ToList()) offsets[f.OriginalDefinition] = offset;
+        _structs[type] = layout;
+        LlvmContext.SetBody(layout.LlvmType, size == align ? [carrier] : [carrier, LlvmContext.Array(Llvm.I8, (uint)(size - align))]);
+        if (target.SizeOf(layout.LlvmType) != size || target.AlignOf(layout.LlvmType) != align) throw custom.Rejection;
+        return layout;
+    }
+
+    /// <summary>[StructLayout(LayoutKind.Auto)] in source, or an IL struct declared without sequential or explicit layout.</summary>
+    private bool IsAutoLayout(INamedTypeSymbol type)
+    {
+        if (Il.OwnerOf(type) is { } owner)
+            return (owner.TypeDefinitionOf(type).Attributes & TypeAttributes.LayoutMask) == TypeAttributes.AutoLayout;
+        return type.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "System.Runtime.InteropServices.StructLayoutAttribute"
+            && a.ConstructorArguments.FirstOrDefault().Value is 3 /* LayoutKind.Auto */);
+    }
+
+    /// <summary>
+    /// The runtime's automatic layout of a struct (CoreCLR's and NativeAOT's alike, measured with NativeAOT on x64 and arm64 over 700 random
+    /// structs, #603): references first in declaration order, then the primitives (enums, pointers, bool and char included) by size, largest
+    /// first and in declaration order within a size, then the other value types in declaration order. Pack is ignored. Alignments are
+    /// TypeMapper.AutomaticLayoutSlot's: in a struct holding a reference, a nested struct is aligned to at most 8 and Int128 aligns the struct
+    /// to 8 only. The LLVM struct holds the fields in that order with explicit padding, so its layout is the runtime's; where LLVM would
+    /// still place a field elsewhere, an explicit diagnostic rather than a different layout.
+    /// </summary>
+    private StructLayout? AutomaticLayout(INamedTypeSymbol type)
+    {
+        var fields = InstanceFields(type).ToList();
+        // A ref struct's byref fields aren't references in the sense of the rule; their layout stays the declared one.
+        if (fields.Count == 0 || type.IsRefLikeType) return null;
+        var target = Types.Target;
+        var holdsReferences = Optimizations.IsReferenceOrContainsReferences(type);
+        var pointer = holdsReferences ? TypeMapper.NestedAlignLimit : ulong.MaxValue;
+        int Class(IFieldSymbol f) => f.IsFixedSizeBuffer ? 2 : TypeMapper.AutomaticLayoutClass(f.Type);
+        ulong PrimitiveSize(IFieldSymbol f) => target.SizeOf(FieldStorage(f));
+        var ordered = fields.Where(f => Class(f) == 0)
+            .Concat(fields.Where(f => Class(f) == 1).OrderByDescending(PrimitiveSize)) // OrderBy is stable: declaration order within a size
+            .Concat(fields.Where(f => Class(f) == 2)).ToList();
+        var layout = new StructLayout { Type = type, LlvmType = Llvm.NamedStruct("struct." + Mangler.MetadataName(type)) };
+        _structs[type] = layout; // register first: field types may mention other structs
+        // The runtime's offsets; the LLVM struct gets byte padding wherever its own placement would fall short of them.
+        ulong end = 0, align = 1;
+        List<LLVMTypeRef> elements = [];
+        var offsets = new List<(int Element, ulong Offset)>();
+        foreach (var f in ordered)
+        {
+            LLVMTypeRef slot;
+            ulong place, fieldAlign;
+            if (f is { IsFixedSizeBuffer: true, Type: IPointerTypeSymbol bufferPointer })
+            {
+                slot = LlvmContext.Array(Types.Storage(bufferPointer.PointedAtType), (uint)f.FixedSize);
+                place = fieldAlign = Math.Min(target.AlignOf(slot), pointer);
+            }
+            else
+                (slot, place, fieldAlign) = AutomaticLayoutSlot(f, Class(f), holdsReferences);
+            var start = (end + place - 1) / place * place;
+            if (start > end) elements.Add(LlvmContext.Array(Llvm.I8, (uint)(start - end)));
+            layout.FieldIndex[f] = (uint)elements.Count;
+            layout.FieldIndex[f.OriginalDefinition] = (uint)elements.Count;
+            offsets.Add((elements.Count, start));
+            elements.Add(slot);
+            end = start + target.SizeOf(slot);
+            align = Math.Max(align, fieldAlign);
+        }
+        var size = Types.AutomaticSize(end, align);
+        if (size > end) elements.Add(LlvmContext.Array(Llvm.I8, (uint)(size - end)));
+        LlvmContext.SetBody(layout.LlvmType, [.. elements]);
+        if (target.SizeOf(layout.LlvmType) != size
+            || offsets.Any(o => target.OffsetOf(layout.LlvmType, (uint)o.Element) != o.Offset))
+            throw CompileError.Unsupported($"the automatic layout of struct '{type}' (a nested struct that LLVM aligns more strictly than the runtime does)", type);
+        return layout;
+    }
+
+    // TypeMapper.AutomaticLayoutSlot, with an unsupported field type reported at the field, as FieldStorage does.
+    private (LLVMTypeRef Slot, ulong Place, ulong Align) AutomaticLayoutSlot(IFieldSymbol field, int fieldClass, bool holdsReferences)
+    {
+        _ = FieldStorage(field);
+        return Types.AutomaticLayoutSlot(field.Type, fieldClass, holdsReferences);
+    }
+
+    private static bool IsNumericsVector(ITypeSymbol type) =>
+        type is INamedTypeSymbol { Name: "Vector", Arity: 1, ContainingType: null } v && FunctionCodeGen.InNumericsNamespace(v);
+
+    private static IEnumerable<IFieldSymbol> InstanceFields(INamedTypeSymbol type) =>
+        type.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic && !f.IsConst);
+
+    /// <summary>
+    /// True when the declared layout is the sequential one csharpc built: every explicit offset is the
+    /// field's offset, Pack doesn't lower any field's alignment, and Size is absent or the struct's size.
+    /// </summary>
+    private bool MatchesSequentialLayout(StructLayout layout, CustomLayout custom)
+    {
+        var target = Types.Target;
+        if (custom.Explicit && custom.Offsets.Count != layout.FieldIndex.Keys.Count(f => SymbolEqualityComparer.Default.Equals(f, f.OriginalDefinition)))
+            return false;
+        uint maxAlign = 1;
+        for (uint i = 0; i < Native.LLVMCountStructElementTypes(layout.LlvmType); i++)
+            maxAlign = Math.Max(maxAlign, target.AlignOf(Native.LLVMStructGetTypeAtIndex(layout.LlvmType, i)));
+        if (custom.Pack != 0 && custom.Pack < maxAlign) return false;
+        if (custom.Size != 0 && (ulong)custom.Size != target.SizeOf(layout.LlvmType)) return false;
+        foreach (var (field, offset) in custom.Offsets)
+            if (!layout.FieldIndex.TryGetValue(field.OriginalDefinition, out var index) || target.OffsetOf(layout.LlvmType, index) != (ulong)offset)
+                return false;
+        return true;
+    }
+
+    /// <summary>The CLR name of a ValueTuple: more than seven elements nest the rest in the eighth type argument.</summary>
+    private string TupleClrName(IReadOnlyList<ITypeSymbol> elements) =>
+        elements.Count <= 7
+            ? "System.ValueTuple`" + elements.Count + "[" + string.Join(",", elements.Select(ClrName)) + "]"
+            : "System.ValueTuple`8[" + string.Join(",", elements.Take(7).Select(ClrName)) + "," + TupleClrName([.. elements.Skip(7)]) + "]";
+
+    /// <summary>
+    /// csc reaches Item8 and up as `ldflda Rest; ldfld ItemN`. The elements are stored flat, Rest's at Rest's offset plus their own
+    /// (TypeMapper.TupleLayout), so the address of Rest is that of the rest element its layout puts first, at offset 0.
+    /// </summary>
+    private (LLVMTypeRef Type, uint Index) RestOf(INamedTypeSymbol tuple, ITypeSymbol restType, IFieldSymbol field)
+    {
+        var outer = Types.TupleLayout(tuple);
+        var rest = restType is INamedTypeSymbol { IsTupleType: true } r ? Types.TupleLayout(r) : Types.TupleLayout([((INamedTypeSymbol)restType).TypeArguments[0]]);
+        for (var e = 0; e < rest.Slots.Length; e++)
+            if (rest.Offsets[(int)rest.Slots[e]] == 0) return (outer.Type, outer.Slots[7 + e]);
+        throw CompileError.Unsupported($"the Rest of tuple '{tuple}'", field);
+    }
+
+    /// <summary>LLVM struct type + element index of an instance field of a struct or tuple.</summary>
+    public (LLVMTypeRef Type, uint Index) ValueTypeField(IFieldSymbol field)
+    {
+        var owner = field.ContainingType;
+        // csc names the tuple through its metadata type: System.ValueTuple<T1..T7, TRest> (Rest), and ValueTuple<T1> for a
+        // one-element Rest. The flat tuple of all the elements is what csharpc stores.
+        if (!owner.IsTupleType && TypeMapper.IsSystemStruct(owner, "ValueTuple`1") && field.Name == "Item1")
+            return (Types.Value(owner), 0);
+        if (!owner.IsTupleType && TypeMapper.IsSystemStruct(owner, "ValueTuple`8") && field.Name == "Rest")
+        {
+            var flat = new List<ITypeSymbol>(owner.TypeArguments.Take(7));
+            flat.AddRange(owner.TypeArguments[7] is INamedTypeSymbol { IsTupleType: true } restTuple ? restTuple.TupleElements.Select(e => e.Type) : [owner.TypeArguments[7]]);
+            var tuple = Compilation.CreateTupleTypeSymbol([.. flat]);
+            return RestOf(tuple, owner.TypeArguments[7], field);
+        }
+        if (owner.IsTupleType && (field.CorrespondingTupleField ?? field).Name == "Rest" && owner.TupleElements.Length > 7)
+            return RestOf(owner, field.Type, field);
+        if (owner.IsTupleType)
+        {
+            // Named elements (`t.x`) alias the underlying ItemN field.
+            var name = (field.CorrespondingTupleField ?? field).Name;
+            if (!name.StartsWith("Item", StringComparison.Ordinal) || !uint.TryParse(name.AsSpan(4), out var n) || n == 0 || n > owner.TupleElements.Length)
+                throw CompileError.Unsupported($"tuple field '{field.Name}'" + (name == "Rest" ? " (csharpc flattens tuples of more than seven elements)" : ""), field);
+            return (Types.Value(owner), Types.TupleLayout(owner).Slots[n - 1]);
+        }
+        var layout = GetStructLayout(owner);
+        return layout.FieldIndex.TryGetValue(field.OriginalDefinition, out var index)
+            ? (layout.LlvmType, index)
+            : throw CompileError.Unsupported($"field '{field.Name}' of struct '{owner.Name}' (its layout could not be built)", field);
+    }
+
+    /// <summary>
+    /// Method table for boxed instances of a struct: { object MT, name, 8 + size, 0, [ToString, Equals, GetHashCode] }.
+    /// Overrides take `this` as a pointer to the struct, so the vtable points at unboxing thunks.
+    /// </summary>
+    public LLVMValueRef StructMethodTable(INamedTypeSymbol type)
+    {
+        if (IsCanonDependent(type)) return CanonMethodTable; // shared generic code: the exact table comes from a dictionary
+        var layout = GetStructLayout(type);
+        if (!layout.MethodTable.IsNull) return layout.MethodTable;
+
+        // ValueTask and CancellationToken are one pointer (their task, their source), not the reference assembly's fields: the size
+        // their boxes are allocated with (FunctionCodeGen.Box), which MemberwiseClone copies.
+        var size = 8 + Types.Target.SizeOf(IsPointerLibraryStruct(layout.Type) ? Types.Storage(layout.Type) : layout.LlvmType);
+        // Same header as class method tables (TypeMapper.MethodTableHeader): base, name, size, flags,
+        // interface map, interface count, reserved — then the vtable.
+        var mtType = Llvm.Struct(Llvm.Ptr, Llvm.Ptr, Llvm.I32, Llvm.I32, Llvm.Ptr, Llvm.I32, Llvm.I32,
+            LlvmContext.Array(VTableSlotType, ClassLayout.ObjectSlotCount));
+        var global = Module.AddGlobal(Mangler.TypeSymbol(layout.Type, "MT"), mtType, constant: true, linkage: LLVMLinkage.Internal);
+        layout.MethodTable = global;
+
+        // ToString, Equals, GetHashCode: the struct's overrides (through unboxing thunks), else the defaults. A ref struct is never
+        // boxed (typeof and reflection only name it), and the field-wise defaults can't compare its span fields: the object's.
+        var refLike = layout.Type.IsRefLikeType;
+        LLVMValueRef[] entries =
+        [
+            StructOverride(layout.Type, "ToString") is { } toString ? UnboxingThunk(toString) : Runtime("csrt_object_to_string_default", Llvm.Ptr, Llvm.Ptr).Fn,
+            StructOverride(layout.Type, "Equals") is { } equals ? UnboxingThunk(equals)
+                : refLike ? Runtime("csrt_object_equals_default", Llvm.I1, Llvm.Ptr, Llvm.Ptr).Fn : BoxedDefaultEquals(layout),
+            StructOverride(layout.Type, "GetHashCode") is { } hash ? UnboxingThunk(hash)
+                : refLike ? Runtime("csrt_object_get_hash_code_default", Llvm.I32, Llvm.Ptr).Fn : BoxedDefaultHash(layout),
+        ];
+
+        var (interfaceMap, interfaceCount) = EmitStructInterfaceMap(layout.Type);
+        Native.LLVMSetInitializer(global, Llvm.ConstStruct(
+            ExternalGlobal("csrt_Object_MT"),
+            CString(Mangler.MetadataName(layout.Type)),
+            Llvm.ConstInt(Llvm.I32, (long)size),
+            Llvm.ConstInt(Llvm.I32, 64 /* CSRT_MT_VALUE_TYPE */),
+            interfaceMap, Llvm.ConstInt(Llvm.I32, interfaceCount), Llvm.ConstInt(Llvm.I32, 0),
+            LlvmContext.ConstArray(VTableSlotType, entries.Select(VTableSlotConstant).ToArray())));
+        return global;
+    }
+
+    /// <summary>
+    /// ValueTask and CancellationToken: library structs csharpc represents as one pointer (the task, the source; null for default), whose
+    /// members are mapped one by one rather than shadowed. Their boxes get a struct table like a user struct's (#96).
+    /// </summary>
+    internal static bool IsPointerLibraryStruct(INamedTypeSymbol type) =>
+        type is { TypeKind: TypeKind.Struct, Arity: 0, ContainingType: null }
+        && (type.Name, type.ContainingNamespace?.ToDisplayString()) is ("ValueTask", "System.Threading.Tasks") or ("CancellationToken", "System.Threading");
+
+    /// <summary>Interface map for a boxed struct: slots are unboxing thunks into the struct's methods.</summary>
+    private (LLVMValueRef Map, int Count) EmitStructInterfaceMap(INamedTypeSymbol type)
+    {
+        var interfaces = type.AllInterfaces;
+        if (interfaces.IsEmpty) return (LlvmContext.Null(Llvm.Ptr), 0);
+        var entryType = Llvm.Struct(Llvm.Ptr, Llvm.Ptr);
+        List<LLVMValueRef> entries = [];
+        foreach (var itf in interfaces)
+        {
+            var slots = InterfaceSlots(itf).Select(member =>
+                type.FindImplementationForInterfaceMember(member) is IMethodSymbol impl && !impl.IsAbstract
+                    && (IsUserMethod(impl) || (IsPointerLibraryStruct(type) && !SymbolEqualityComparer.Default.Equals(CoreLib.Map(impl), impl))) // their corelib shadows
+                    ? UnboxingThunk(impl, slot: true)
+                    : LlvmContext.Null(Llvm.Ptr)).ToArray();
+            var slotsInit = LlvmContext.ConstArray(Llvm.Ptr, slots);
+            var slotTable = Module.AddGlobal(Mangler.TypeSymbol(type, "ITBL" + entries.Count), Native.LLVMTypeOf(slotsInit), slotsInit,
+                constant: true, linkage: LLVMLinkage.Internal);
+            Native.LLVMSetUnnamedAddress(slotTable, 2);
+            entries.Add(LlvmContext.ConstNamedStruct(entryType, InterfaceMethodTable(itf), slotTable));
+        }
+        var mapInit = LlvmContext.ConstArray(entryType, [.. entries]);
+        var map = Module.AddGlobal(Mangler.TypeSymbol(type, "IMAP"), Native.LLVMTypeOf(mapInit), mapInit,
+            constant: true, linkage: LLVMLinkage.Internal);
+        Native.LLVMSetUnnamedAddress(map, 2);
+        return (map, entries.Count);
+    }
+
+    private readonly Dictionary<nint, LLVMValueRef> _unboxingThunks = [];
+
+    /// <summary>thunk(box, args...) => method(box + 8, args...); one per method (vtable and interface slots, delegates share it).</summary>
+    /// <param name="method">The struct's method the thunk calls on the boxed value.</param>
+    /// <param name="slot">
+    /// The thunk fills a slot of the boxed struct's method table or interface map: that doesn't make the method reachable by itself
+    /// (a virtual call site does, ModuleCodeGen.SlotFunction). Used for the interface maps: the table of a struct built while lowering a corelib method
+    /// (Assembly.GetTypes' list of every type of an IL assembly) would root every method of every struct of the library, and with them
+    /// the failures of library code the program never runs.
+    /// </param>
+    internal LLVMValueRef UnboxingThunk(IMethodSymbol method, bool slot = false)
+    {
+        if (IsCanonDependentMethod(method))
+            throw new CompileError("CSLLVM0004", $"internal error: unboxing thunk requested for canonical method '{method}'", null);
+        var outerSlot = _slotReference;
+        if (slot) _slotReference = true;
+        LoweredFunction target;
+        try { target = GetFunction(method); }
+        finally { _slotReference = outerSlot; }
+        if (_unboxingThunks.TryGetValue(target.Fn.Handle, out var existing)) return existing;
+        var fn = Module.AddFunction(Mangler.Method(method) + "$unbox", target.Type);
+        _unboxingThunks[target.Fn.Handle] = fn;
+        Native.LLVMSetLinkage(fn, LLVMLinkage.Internal);
+        using var b = new IrBuilder(Llvm);
+        b.PositionAtEnd(b.AppendBlock(fn, "entry"));
+        var args = new LLVMValueRef[method.Parameters.Length + 1];
+        args[0] = b.InBoundsGep(Llvm.I8, fn.Param(0), [Llvm.ConstInt(Llvm.I64, 8)], "payload");
+        // A corelib [ShadowInstance] static standing for the method takes the receiver by value (a library struct's override with no shadow
+        // of its own, ValueTask/CancellationToken's Equals and GetHashCode, #96): the value in the box, not its address.
+        if (CoreLib.Map(method) is { } mapped && CoreLib.IsInstanceShadow(mapped) && mapped.Parameters[0].RefKind == RefKind.None)
+            args[0] = b.Load(Types.Storage(mapped.Parameters[0].Type), args[0]);
+        for (var i = 1; i < args.Length; i++) args[i] = fn.Param((uint)i);
+        var result = b.Call(target.Type, target.Fn, args);
+        if (method.ReturnsVoid) b.RetVoid(); else b.Ret(result);
+        return fn;
+    }
+}
+
+public sealed partial class ModuleCodeGen
+{
+    private readonly Dictionary<INamedTypeSymbol, LLVMValueRef> _memoryMethodTables = new(SymbolEqualityComparer.Default);
+
+    /// <summary>
+    /// Method table for boxed Memory&lt;T&gt; / ReadOnlyMemory&lt;T&gt; ({ data pointer, length } after the header):
+    /// generic code boxes them (non-generic IEqualityComparer / IEnumerator.Current paths of Roslyn's
+    /// segmented collections keyed by ReadOnlyMemory&lt;char&gt;). Equals accepts the other memory type of the
+    /// same T, as .NET's Equals(object) does. Like boxed tuples, no interface map.
+    /// </summary>
+    public LLVMValueRef MemoryMethodTable(INamedTypeSymbol memory)
+    {
+        if (IsCanonDependent(memory)) return CanonMethodTable; // shared generic code: the exact table comes from a dictionary
+        if (_memoryMethodTables.TryGetValue(memory, out var existing)) return existing;
+        var index = _memoryMethodTables.Count;
+        var mtType = Llvm.Struct(Llvm.Ptr, Llvm.Ptr, Llvm.I32, Llvm.I32, Llvm.Ptr, Llvm.I32, Llvm.I32, LlvmContext.Array(VTableSlotType, ClassLayout.ObjectSlotCount));
+        var global = Module.AddGlobal($"__memory{index}_MT", mtType, constant: true, linkage: LLVMLinkage.Internal);
+        _memoryMethodTables[memory] = global;
+        RegisterTypeMethodTable(global, memory); // the Type object of a boxed Memory<T> is typeof(Memory<T>)
+        LoweredFunction Make(string name, LLVMTypeRef ret, params LLVMTypeRef[] ps)
+        {
+            var type = Llvm.FunctionType(ret, ps);
+            var fn = Module.AddFunction($"__memory{index}_{name}", type);
+            Native.LLVMSetLinkage(fn, LLVMLinkage.Internal);
+            return new LoweredFunction(fn, type);
+        }
+        var toString = Make("ToString", Llvm.Ptr, Llvm.Ptr);
+        var equals = Make("Equals", Llvm.I1, Llvm.Ptr, Llvm.Ptr);
+        var hash = Make("GetHashCode", Llvm.I32, Llvm.Ptr);
+        var size = 8 + Types.Target.SizeOf(Types.Value(memory));
+        Native.LLVMSetInitializer(global, Llvm.ConstStruct(ExternalGlobal("csrt_Object_MT"), CString(ClrName(memory)),
+            Llvm.ConstInt(Llvm.I32, (long)size), Llvm.ConstInt(Llvm.I32, 64 /* CSRT_MT_VALUE_TYPE */), LlvmContext.Null(Llvm.Ptr), Llvm.ConstInt(Llvm.I32, 0), Llvm.ConstInt(Llvm.I32, 0),
+            LlvmContext.ConstArray(VTableSlotType, VTableSlotConstant(toString.Fn), VTableSlotConstant(equals.Fn), VTableSlotConstant(hash.Fn))));
+        var counterpart = Compilation.GetTypeByMetadataName(memory.MetadataName == "Memory`1" ? "System.ReadOnlyMemory`1" : "System.Memory`1")!
+            .Construct(memory.TypeArguments[0]);
+        var counterpartMt = MemoryMethodTable(counterpart);
+        new FunctionCodeGen(this, null, toString).EmitMemoryBoxToString(memory);
+        new FunctionCodeGen(this, null, equals).EmitMemoryBoxEquals(memory, global, counterpartMt);
+        new FunctionCodeGen(this, null, hash).EmitMemoryBoxHash(memory);
+        return global;
+    }
+
+    private readonly Dictionary<INamedTypeSymbol, LLVMValueRef> _tupleMethodTables = new(SymbolEqualityComparer.Default);
+
+    /// <summary>Method table for boxed tuples: { header, [ToString, Equals, GetHashCode] } with element-wise thunks.</summary>
+    public LLVMValueRef TupleMethodTable(INamedTypeSymbol tuple, FunctionCodeGen _)
+    {
+        if (IsCanonDependent(tuple)) return CanonMethodTable; // shared generic code: the exact table comes from a dictionary
+        if (_tupleMethodTables.TryGetValue(tuple, out var existing)) return existing;
+        var index = _tupleMethodTables.Count;
+        var mtType = Llvm.Struct(Llvm.Ptr, Llvm.Ptr, Llvm.I32, Llvm.I32, Llvm.Ptr, Llvm.I32, Llvm.I32, LlvmContext.Array(VTableSlotType, ClassLayout.ObjectSlotCount));
+        var global = Module.AddGlobal($"__tuple{index}_MT", mtType, constant: true, linkage: LLVMLinkage.Internal);
+        _tupleMethodTables[tuple] = global;
+        LoweredFunction Make(string name, LLVMTypeRef ret, params LLVMTypeRef[] ps)
+        {
+            var type = Llvm.FunctionType(ret, ps);
+            var fn = Module.AddFunction($"__tuple{index}_{name}", type);
+            Native.LLVMSetLinkage(fn, LLVMLinkage.Internal);
+            return new LoweredFunction(fn, type);
+        }
+        var toString = Make("ToString", Llvm.Ptr, Llvm.Ptr);
+        var equals = Make("Equals", Llvm.I1, Llvm.Ptr, Llvm.Ptr);
+        var hash = Make("GetHashCode", Llvm.I32, Llvm.Ptr);
+        var size = 8 + Types.Target.SizeOf(Types.Value(tuple));
+        var name = TupleClrName(tuple.TupleElements.Select(e => e.Type).ToList());
+        Native.LLVMSetInitializer(global, Llvm.ConstStruct(ExternalGlobal("csrt_Object_MT"), CString(name),
+            Llvm.ConstInt(Llvm.I32, (long)size), Llvm.ConstInt(Llvm.I32, 64 /* CSRT_MT_VALUE_TYPE */), LlvmContext.Null(Llvm.Ptr), Llvm.ConstInt(Llvm.I32, 0), Llvm.ConstInt(Llvm.I32, 0),
+            LlvmContext.ConstArray(VTableSlotType, VTableSlotConstant(toString.Fn), VTableSlotConstant(equals.Fn), VTableSlotConstant(hash.Fn))));
+        new FunctionCodeGen(this, null, toString).EmitTupleBoxToString(tuple);
+        new FunctionCodeGen(this, null, equals).EmitTupleBoxEquals(tuple, global);
+        new FunctionCodeGen(this, null, hash).EmitTupleBoxHash(tuple);
+        return global;
+    }
+
+    private readonly Dictionary<bool, LLVMValueRef> _indexRangeMethodTables = [];
+
+    /// <summary>
+    /// Method table for boxed System.Index (<c>isRange: false</c>) and System.Range: ToString, Equals and GetHashCode over the payload at
+    /// offset 8, so Dictionary&lt;Range, V&gt;, HashSet&lt;Index&gt; and <c>object o = ^1</c> behave like any other boxed value type.
+    /// </summary>
+    public LLVMValueRef IndexRangeMethodTable(bool isRange)
+    {
+        if (_indexRangeMethodTables.TryGetValue(isRange, out var existing)) return existing;
+        var name = isRange ? "Range" : "Index";
+        var mtType = Llvm.Struct(Llvm.Ptr, Llvm.Ptr, Llvm.I32, Llvm.I32, Llvm.Ptr, Llvm.I32, Llvm.I32, LlvmContext.Array(VTableSlotType, ClassLayout.ObjectSlotCount));
+        var global = Module.AddGlobal($"__{name}_MT", mtType, constant: true, linkage: LLVMLinkage.Internal);
+        _indexRangeMethodTables[isRange] = global;
+        LoweredFunction Make(string suffix, LLVMTypeRef ret, params LLVMTypeRef[] ps)
+        {
+            var type = Llvm.FunctionType(ret, ps);
+            var fn = Module.AddFunction($"__{name}_{suffix}", type);
+            Native.LLVMSetLinkage(fn, LLVMLinkage.Internal);
+            return new LoweredFunction(fn, type);
+        }
+        var toString = Make("ToString", Llvm.Ptr, Llvm.Ptr);
+        var equals = Make("Equals", Llvm.I1, Llvm.Ptr, Llvm.Ptr);
+        var hash = Make("GetHashCode", Llvm.I32, Llvm.Ptr);
+        var symbol = Compilation.GetTypeByMetadataName("System." + name)!;
+        var size = 8 + Types.Target.SizeOf(Types.Value(symbol));
+        Native.LLVMSetInitializer(global, Llvm.ConstStruct(ExternalGlobal("csrt_Object_MT"), CString("System." + name),
+            Llvm.ConstInt(Llvm.I32, (long)size), Llvm.ConstInt(Llvm.I32, 64 /* CSRT_MT_VALUE_TYPE */), LlvmContext.Null(Llvm.Ptr), Llvm.ConstInt(Llvm.I32, 0), Llvm.ConstInt(Llvm.I32, 0),
+            LlvmContext.ConstArray(VTableSlotType, VTableSlotConstant(toString.Fn), VTableSlotConstant(equals.Fn), VTableSlotConstant(hash.Fn))));
+        new FunctionCodeGen(this, null, toString).EmitIndexRangeBoxToString(symbol);
+        new FunctionCodeGen(this, null, equals).EmitIndexRangeBoxEquals(symbol, global);
+        new FunctionCodeGen(this, null, hash).EmitIndexRangeBoxHash(symbol);
+        return global;
+    }
+}

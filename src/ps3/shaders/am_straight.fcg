@@ -1,0 +1,11 @@
+// Cuphead/Sprites/AlphaMasked's second pass: the sprite's colour, not premultiplied (the pass blends it in by
+// the target's alpha).
+void main(
+    float4 v_color : COLOR0,
+    float2 v_uv : TEXCOORD0,
+    float4 v_blend : TEXCOORD1,
+    uniform sampler2D tex : TEXUNIT0,
+    out float4 o_color : COLOR)
+{
+    o_color = tex2D(tex, v_uv) * v_color * v_blend;
+}

@@ -1,0 +1,24 @@
+// Sprites/Blend Modes/Overlay (Sally's lanterns): the texel and what was behind it (a grab of the target,
+// sampled at the pixel: p2.zw one over the target's size), multiplied where the grab's red is over one half
+// and screened under it, times the colour; premultiplied.
+void main(
+    float4 v_color : COLOR0,
+    float2 v_uv : TEXCOORD0,
+    float4 v_blend : TEXCOORD1,
+    float4 p0 : TEXCOORD2,
+    float4 p1 : TEXCOORD3,
+    float4 p2 : TEXCOORD4,
+    float4 wpos : WPOS,
+    uniform sampler2D tex : TEXUNIT0,
+    uniform sampler2D grab : TEXUNIT1,   // the target as it was just before (Unity's GrabPass)
+    out float4 o_color : COLOR)
+{
+    float4 s = tex2D(tex, v_uv);
+    float4 c = v_color * v_blend;
+    float3 g = tex2D(grab, wpos.xy * p2.zw).rgb;
+    float3 mul = 2.0 * g * s.rgb;
+    float3 scr = 1.0 - 2.0 * (1.0 - g) * (1.0 - s.rgb);
+    float3 o = lerp(scr, mul, step(0.5, g.r)) * c.rgb;
+    float a = s.a * c.a;
+    o_color = float4(o * a, a);
+}

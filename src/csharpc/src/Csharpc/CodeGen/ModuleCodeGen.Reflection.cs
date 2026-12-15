@@ -1,0 +1,2140 @@
+using System.Collections.Immutable;
+using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
+using Csharpc.Frontend.Il;
+using Csharpc.Llvm;
+using Microsoft.CodeAnalysis;
+
+namespace Csharpc.CodeGen;
+
+/// <summary>
+/// Member reflection as NativeAOT does it (docs/adr/0018-reflection-metadata.md): metadata for
+/// constructors, methods, their parameters and custom attributes is generated at compile time for the
+/// types that reach a [DynamicallyAccessedMembers] location — a generic parameter so annotated
+/// instantiated with the type, or `typeof(T)` passed straight to an annotated Type parameter — and only
+/// when the program can read it (a Type.GetConstructors()-like member is lowered: the table global is
+/// requested). Invocation goes through a generated stub per member. Open generic registrations
+/// (`Singleton(typeof(IOptions&lt;&gt;), typeof(OptionsManager&lt;&gt;))`) get the closed instantiations the
+/// program can request (the service types it has method tables for), so MakeGenericType finds them.
+/// The tables are csrt_ReflectionInfo &amp; co. (src/runtime/csrt.h), read by corelib/Reflection/Members.cs.
+/// </summary>
+public sealed partial class ModuleCodeGen
+{
+    // DynamicallyAccessedMemberTypes values csharpc keeps metadata for.
+    internal const int DamPublicParameterlessConstructor = 0x1, DamPublicConstructors = 0x3, DamNonPublicConstructors = 0x4,
+        DamPublicMethods = 0x8, DamNonPublicMethods = 0x10, DamPublicFields = 0x20, DamNonPublicFields = 0x40,
+        DamPublicProperties = 0x200, DamNonPublicProperties = 0x400, DamPublicEvents = 0x800, DamNonPublicEvents = 0x1000;
+    internal const int DamConstructors = DamPublicConstructors | DamNonPublicConstructors, DamMethods = DamPublicMethods | DamNonPublicMethods,
+        DamProperties = DamPublicProperties | DamNonPublicProperties, DamFields = DamPublicFields | DamNonPublicFields,
+        DamEvents = DamPublicEvents | DamNonPublicEvents;
+
+    // CSRT_RI_* (csrt.h)
+    private const uint RiPublicConstructors = 1, RiNonPublicConstructors = 2, RiPublicMethods = 4, RiNonPublicMethods = 8,
+        RiPublicProperties = 32, RiNonPublicProperties = 64, RiPublicFields = 256, RiNonPublicFields = 512,
+        RiPublicEvents = 1024, RiNonPublicEvents = 2048;
+
+    private readonly Dictionary<ITypeSymbol, int> _damMarks = new(SymbolEqualityComparer.Default);
+    private readonly Queue<ITypeSymbol> _damQueue = new();
+    // typeof(X).GetMethod("Name") / GetProperty("Name"): only the members with that name (ILLink's rule).
+    private readonly Dictionary<ITypeSymbol, List<(int Kinds, string Name)>> _damNames = new(SymbolEqualityComparer.Default);
+    private readonly Queue<(ITypeSymbol Type, int Kinds, string Name)> _damNamedQueue = new();
+    private readonly HashSet<ISymbol> _damInstantiations = new(SymbolEqualityComparer.Default);
+    private readonly Dictionary<ITypeSymbol, List<(int Kinds, string Name)>> _openNamed = new(SymbolEqualityComparer.Default);
+    private readonly Dictionary<ITypeSymbol, ReflectionEntry> _reflectionEntries = new(SymbolEqualityComparer.Default);
+    private readonly List<ReflectionEntry> _reflectionOrder = [];
+    // Open generic registrations: service definition -> implementation definitions (with what they keep).
+    private readonly Dictionary<INamedTypeSymbol, List<(INamedTypeSymbol Implementation, int Kinds)>> _openGenericPairs = new(SymbolEqualityComparer.Default);
+    private int _closedServicesScanned;
+    private LLVMValueRef _reflectionTable, _delegateMethodTable, _virtualDelegateMethodTable, _delegateSignatureTable, _defaultMemberTable;
+    // Delegate types the program names (typeof(D)): MethodInfo.CreateDelegate checks a method against their Invoke.
+    private readonly HashSet<INamedTypeSymbol> _delegateSignatureTypes = new(SymbolEqualityComparer.Default);
+    private readonly Queue<INamedTypeSymbol> _delegateSignatureQueue = new();
+    private readonly List<(LLVMValueRef Mt, LLVMValueRef Return, List<LLVMValueRef> Parameters)> _delegateSignatures = [];
+    private readonly Dictionary<IMethodSymbol, MethodRecordData> _methodRecords = new(SymbolEqualityComparer.Default);
+    // By function name: an IL method that fails to compile is replaced by a stub of the same name (its old value is deleted).
+    private readonly Dictionary<nint, (LLVMValueRef Fn, IMethodSymbol Method, bool SourceLambda, string Name)> _delegateCreations = [];
+    private readonly Dictionary<nint, (string Fn, MethodRecordData Record)> _delegateMethods = [];
+    private readonly HashSet<nint> _delegateDescribed = [];
+    private readonly Dictionary<IMethodSymbol, List<ClassLayout>> _virtualDelegateRoots = new(SymbolEqualityComparer.Default);
+    private readonly Dictionary<INamedTypeSymbol, HashSet<(int Slot, string? Instantiation)>> _interfaceDelegateSlots = new(SymbolEqualityComparer.Default);
+    private readonly Dictionary<(nint TargetMt, string Fn), (LLVMValueRef TargetMt, string Fn, MethodRecordData Record)> _virtualDelegateMethods = [];
+    private readonly HashSet<(nint TargetMt, string Fn)> _virtualDelegateDescribed = [];
+    private SyntaxNode? _reflectionSyntax;
+
+    private sealed class ReflectionEntry
+    {
+        public required ITypeSymbol Type;
+        public required LLVMValueRef Mt;
+        public uint Described;
+        public uint Complete; // the Described kinds listed in full (the others: only members asked for by name)
+        public HashSet<ISymbol> Listed = new(SymbolEqualityComparer.Default); // the constructors and methods listed so far
+        public HashSet<ISymbol> ListedBackingFields = new(SymbolEqualityComparer.Default); // field-like events whose backing field is listed
+        public List<MethodRecordData> Constructors = [], Methods = [];
+        public List<AttributeRecordData> Attributes = [];
+        public List<AttributeRecordData>? InheritedAttributes; // Type.GetCustomAttributes(inherit: true): own plus the base types' inheritable ones; null: not known
+        public List<PropertyRecordData> Properties = [];
+        public List<FieldRecordData> Fields = [];
+        public List<EventRecordData> Events = [];
+    }
+
+    /// <summary>A field: accessor stubs (object Get(object), void Set(object, object)), attributes and FieldAttributes.</summary>
+    internal sealed record FieldRecordData(LLVMValueRef Name, LLVMValueRef Declaring, LLVMValueRef Type, LLVMValueRef Get, LLVMValueRef Set,
+        List<AttributeRecordData> Attributes, uint FieldAttributes);
+
+    /// <summary>
+    /// An event: the handler type, its add/remove/raise accessors' method records (null: none visible from the reflected type),
+    /// attributes, CSRT_EVENT_* flags and EventAttributes.
+    /// </summary>
+    internal sealed record EventRecordData(IEventSymbol Event, LLVMValueRef Name, LLVMValueRef Declaring, LLVMValueRef Type, MethodRecordData? Add, MethodRecordData? Remove,
+        MethodRecordData? Raise, List<AttributeRecordData> Attributes, uint Flags, uint EventAttributes);
+
+    /// <summary>A property: its accessors' method records (null: none), attributes, and CSRT_PROPERTY_* flags.</summary>
+    internal sealed record PropertyRecordData(IPropertySymbol Property, LLVMValueRef Name, LLVMValueRef Type, MethodRecordData? Getter, MethodRecordData? Setter,
+        List<AttributeRecordData> Attributes, uint Flags);
+
+    internal sealed class MethodRecordData
+    {
+        public required IMethodSymbol Method;
+        public required LLVMValueRef Name, Declaring, ReturnType, Invoke;
+        // The method's own function, for MethodInfo.CreateDelegate (instance methods of classes; else null).
+        public LLVMValueRef Function;
+        // The thunk (ignored target, this, args...) of an instance method, for an open instance delegate (CreateDelegate without a target).
+        public LLVMValueRef OpenFunction;
+        public required List<ParameterRecordData> Parameters;
+        public required List<AttributeRecordData> Attributes;
+        public List<AttributeRecordData> ReturnAttributes = [];
+        public required uint MethodAttributes, Flags;
+        // A listed method's invoker and function are made only once the program can use them (ModuleCodeGen.LazyInvokers.cs).
+        public bool InvokePending, FunctionPending, OpenPending;
+    }
+
+    internal sealed record ParameterRecordData(LLVMValueRef Name, LLVMValueRef Type, LLVMValueRef DefaultValue, List<AttributeRecordData> Attributes, uint Flags);
+    internal sealed record AttributeRecordData(LLVMValueRef Type, LLVMValueRef Create, LLVMValueRef Data);
+
+    /// <summary>A custom attribute as metadata stores it: the constructor, fixed and named arguments.</summary>
+    internal sealed record AttributeInstance(IMethodSymbol Constructor, ImmutableArray<AttributeValue> Fixed, ImmutableArray<(string Name, bool IsField, AttributeValue Value)> Named);
+
+    /// <summary>A typed attribute argument: primitives, strings and enums (underlying value), Types, arrays, null.</summary>
+    internal sealed record AttributeValue(ITypeSymbol Type, object? Value);
+
+    /// <summary>The program's csrt_ReflectionTable (filled in once codegen is done).</summary>
+    internal LLVMValueRef ReflectionTable()
+    {
+        if (_reflectionTable.IsNull)
+            _reflectionTable = Module.AddGlobal("csharpc.reflection", TypeTableHeader, constant: true, linkage: LLVMLinkage.Private);
+        return _reflectionTable;
+    }
+
+    /// <summary>The delegate signatures behind MethodInfo.CreateDelegate (programs that call it have one).</summary>
+    internal LLVMValueRef DefaultMemberTable()
+    {
+        if (_defaultMemberTable.IsNull)
+            _defaultMemberTable = Module.AddGlobal("csharpc.defaultmembers", TypeTableHeader, constant: true, linkage: LLVMLinkage.Private);
+        return _defaultMemberTable;
+    }
+
+    internal LLVMValueRef DelegateSignatureTable()
+    {
+        if (_delegateSignatureTable.IsNull)
+            _delegateSignatureTable = Module.AddGlobal("csharpc.delegatesignatures", TypeTableHeader, constant: true, linkage: LLVMLinkage.Private);
+        return _delegateSignatureTable;
+    }
+
+    /// <summary>typeof(D) for a delegate type D: its Invoke signature may be needed by CreateDelegate.</summary>
+    internal void NoteDelegateType(INamedTypeSymbol type)
+    {
+        if (IsCanonDependent(type)) return;
+        if (type.TypeKind == TypeKind.Delegate && type.DelegateInvokeMethod is not null && !TypeSubstitution.IsOpen(type) && _delegateSignatureTypes.Add(type))
+            _delegateSignatureQueue.Enqueue(type);
+    }
+
+    private bool DescribeDelegateSignatures()
+    {
+        var any = false;
+        while (_delegateSignatureQueue.TryDequeue(out var type))
+        {
+            any = true;
+            var invoke = type.DelegateInvokeMethod!;
+            if (invoke.Parameters.Any(p => p.RefKind != RefKind.None || p.Type is IPointerTypeSymbol or IFunctionPointerTypeSymbol || p.Type.IsRefLikeType)
+                || invoke.RefKind != RefKind.None || invoke.ReturnType.IsRefLikeType || invoke.ReturnType is IPointerTypeSymbol or IFunctionPointerTypeSymbol)
+                continue; // by-ref and pointer signatures: CreateDelegate reports them as not supported
+            try
+            {
+                _delegateSignatures.Add((MetadataMethodTable(type), invoke.ReturnsVoid ? LlvmContext.Null(Llvm.Ptr) : MetadataMethodTable(invoke.ReturnType),
+                    invoke.Parameters.Select(p => MetadataMethodTable(p.Type)).ToList()));
+            }
+            catch (CompileError) { }
+        }
+        return any;
+    }
+
+    /// <summary>The csrt_DelegateMethodTable behind Delegate.Method (only programs that read it have one).</summary>
+    internal LLVMValueRef DelegateMethodTable()
+    {
+        if (_delegateMethodTable.IsNull)
+            _delegateMethodTable = Module.AddGlobal("csharpc.delegatemethods", TypeTableHeader, constant: true, linkage: LLVMLinkage.Private);
+        return _delegateMethodTable;
+    }
+
+    /// <summary>The csrt_VirtualDelegateMethodTable behind Delegate.Method for virtual/interface slots (only emitted when Delegate.Method is read).</summary>
+    internal LLVMValueRef VirtualDelegateMethodTable()
+    {
+        if (_virtualDelegateMethodTable.IsNull)
+            _virtualDelegateMethodTable = Module.AddGlobal("csharpc.virtualdelegatemethods", TypeTableHeader, constant: true, linkage: LLVMLinkage.Private);
+        return _virtualDelegateMethodTable;
+    }
+
+    // ======================================================================================
+    // Which types are reflected over: the [DynamicallyAccessedMembers] dataflow
+    // ======================================================================================
+
+    /// <summary>The DynamicallyAccessedMemberTypes an attribute list asks for (0: none).</summary>
+    private static readonly bool s_traceDam = Environment.GetEnvironmentVariable("CSHARPC_TRACE_REFLECTION") == "1";
+
+    internal static int DamKindsOf(ImmutableArray<AttributeData> attributes)
+    {
+        foreach (var a in attributes)
+            if (a.AttributeClass is { Name: "DynamicallyAccessedMembersAttribute" } c
+                && c.ContainingNamespace?.ToDisplayString() == "System.Diagnostics.CodeAnalysis"
+                && a.ConstructorArguments is [{ Value: int kinds }])
+                return kinds;
+        return 0;
+    }
+
+    /// <summary>Keeps metadata for the members of <paramref name="type"/> that <paramref name="kinds"/> names.</summary>
+    internal void MarkDynamicallyAccessed(ITypeSymbol type, int kinds, string? name = null)
+    {
+        if (IsCanonDependent(type))
+        {
+            if (!TryNoteSharedDynamicallyAccessed(type, kinds, name)) CheckNotCanonical(type, "dynamically-accessed reflection metadata");
+            return;
+        }
+        if ((kinds & DamNestedTypes) != 0 && name is null && type is INamedTypeSymbol owner && !TypeSubstitution.IsOpen(owner)) MarkNestedTypes(owner, kinds);
+        kinds &= DamConstructors | DamMethods | DamProperties | DamFields | DamEvents;
+        if (s_traceDam) Console.Error.WriteLine($"[csharpc] keep {kinds:x} {(name is null ? "(all)" : name)} of {type} by {_currentCaller?.ToDisplayString() ?? _whyContext}");
+        if (kinds == 0 || type is ITypeParameterSymbol || type.TypeKind == TypeKind.Error) return;
+        if (type is INamedTypeSymbol named && (named.IsUnboundGenericType || TypeSubstitution.IsOpen(named)))
+        {
+            // typeof(Impl<>): the closed instantiations the program has keep the same members.
+            if (named.IsUnboundGenericType || named.IsDefinition) type = named.OriginalDefinition;
+            else return;
+            // typeof(Impl<>).GetMethod("Name"): the instantiations keep just that member, as ILLink does
+            // (typeof(Expression<>).GetMethod("Compile") must not keep Expression's 400 static factories
+            // for every Expression<TDelegate>).
+            if (name is not null)
+            {
+                if (!_openNamed.TryGetValue(type, out var openNames)) _openNamed[type] = openNames = [];
+                if (!openNames.Contains((kinds, name)))
+                {
+                    openNames.Add((kinds, name));
+                    _closedServicesScanned = 0;
+                }
+            }
+        }
+        var previous = _damMarks.GetValueOrDefault(type);
+        if (name is not null)
+        {
+            if ((previous | kinds) == previous) return;
+            if (!_damNames.TryGetValue(type, out var names)) _damNames[type] = names = [];
+            if (names.Contains((kinds, name))) return;
+            names.Add((kinds, name));
+            _damNamedQueue.Enqueue((type, kinds, name));
+            return;
+        }
+        if ((previous | kinds) == previous) return;
+        _damMarks[type] = previous | kinds;
+        _damQueue.Enqueue(type);
+        if (type is INamedTypeSymbol { IsGenericType: true, IsDefinition: true }) _closedServicesScanned = 0; // its instantiations too
+    }
+
+    /// <summary>
+    /// `Type.GetType("Ns.Name")` / `assembly.GetType("Ns.Name")` with a constant name: the type is kept (it gets a
+    /// method table, so the run-time lookup finds it), as ILLink keeps it for NativeAOT. Generic and
+    /// assembly-qualified names resolve as metadata names; a name that resolves to nothing keeps nothing.
+    /// </summary>
+    internal void NoteTypeByName(string name)
+    {
+        var comma = name.IndexOf(',');
+        if (comma >= 0 && name.IndexOf('[') < 0) name = name[..comma];
+        if (name.IndexOfAny(['[', '*', '&']) >= 0) return;
+        if (Compilation.GetTypeByMetadataName(name.Trim()) is not { } type || type.IsGenericType || type.TypeKind == TypeKind.Error) return;
+        try { MetadataMethodTable(type); }
+        catch (CompileError) { }
+    }
+
+    /// <summary>A generic method or type instantiation: its annotated type parameters keep members of their arguments.</summary>
+    internal void NoteDynamicallyAccessedInstantiation(ISymbol symbol)
+    {
+        // A canonical form stands for instantiations, each noted itself (GetFunction notes the exact method before it redirects to the
+        // shared one, GetLayout every exact class): [DynamicallyAccessedMembers] on a marker would describe nothing real.
+        if (symbol is ITypeSymbol canonicalType ? IsCanonDependent(canonicalType)
+            : symbol is IMethodSymbol canonicalMethod ? IsCanonDependentMethod(canonicalMethod)
+            : symbol.ContainingType is { } owner0 && IsCanonDependent(owner0)) return;
+        switch (symbol)
+        {
+            case IMethodSymbol { IsGenericMethod: true } method when !method.IsDefinition && !TypeSubstitution.IsOpen(method):
+                if (!_damInstantiations.Add(method)) break;
+                for (var i = 0; i < method.TypeParameters.Length; i++)
+                    if (DamKindsOf(method.OriginalDefinition.TypeParameters[i].GetAttributes()) is var kinds and not 0)
+                    {
+                        MarkDynamicallyAccessed(method.TypeArguments[i], kinds);
+                        if (IsEventSourceWrite(method)) MarkEventPayloadGraph(method.TypeArguments[i]);
+                    }
+                if (method.ContainingType is { } owner) NoteDynamicallyAccessedInstantiation(owner);
+                break;
+            case IMethodSymbol { ContainingType: { } declaring }:
+                NoteDynamicallyAccessedInstantiation(declaring);
+                break;
+            case INamedTypeSymbol { IsGenericType: true } type when !type.IsDefinition && !type.IsUnboundGenericType && !TypeSubstitution.IsOpen(type):
+                for (INamedTypeSymbol? t = type; t is not null; t = t.ContainingType)
+                {
+                    if (!_damInstantiations.Add(t)) break;
+                    for (var i = 0; i < t.TypeParameters.Length; i++)
+                        if (DamKindsOf(t.OriginalDefinition.TypeParameters[i].GetAttributes()) is var kinds and not 0)
+                            MarkDynamicallyAccessed(t.TypeArguments[i], kinds);
+                }
+                break;
+        }
+    }
+
+    /// <summary>
+    /// A call site: a `typeof(T)` argument for a parameter annotated with [DynamicallyAccessedMembers] keeps
+    /// T's members; two open-generic typeof arguments, one of them annotated, register an implementation
+    /// for a service (DI's ServiceDescriptor(typeof(IOptions&lt;&gt;), typeof(OptionsManager&lt;&gt;))).
+    /// </summary>
+    internal void NoteDynamicallyAccessedArguments(IMethodSymbol method, Func<int, ITypeSymbol?> typeofArgument)
+    {
+        INamedTypeSymbol? openArgument = null;
+        (INamedTypeSymbol Type, int Kinds)? openAnnotated = null;
+        for (var i = 0; i < method.Parameters.Length; i++)
+        {
+            if (typeofArgument(i) is not { } type) continue;
+            var kinds = DamKindsOf(method.OriginalDefinition.Parameters[i].GetAttributes());
+            // A property's [DynamicallyAccessedMembers] covers its setter's value, as ILLink applies it
+            // (`info.BoxType = typeof(Box)`, later Activator.CreateInstance(info.BoxType)).
+            if (kinds == 0 && i == method.Parameters.Length - 1
+                && method.OriginalDefinition is { MethodKind: MethodKind.PropertySet, AssociatedSymbol: IPropertySymbol property })
+                kinds = DamKindsOf(property.GetAttributes());
+            if (type is INamedTypeSymbol { IsGenericType: true } open && (open.IsUnboundGenericType || open.IsDefinition))
+            {
+                if (kinds != 0 && openAnnotated is null) openAnnotated = (open.OriginalDefinition, kinds);
+                else openArgument ??= open.OriginalDefinition;
+            }
+            if (kinds != 0) MarkDynamicallyAccessed(type, kinds);
+        }
+        if (openArgument is { } service && openAnnotated is { } implementation && service.Arity == implementation.Type.Arity
+            && !SymbolEqualityComparer.Default.Equals(service, implementation.Type))
+        {
+            if (!_openGenericPairs.TryGetValue(service, out var list)) _openGenericPairs[service] = list = [];
+            if (!list.Any(p => SymbolEqualityComparer.Default.Equals(p.Implementation, implementation.Type)))
+            {
+                list.Add(implementation);
+                _closedServicesScanned = 0; // rescan the services seen so far for this new pair
+            }
+        }
+    }
+
+    /// <summary>
+    /// Closes over the instantiations the program can ask for: a closed instantiation of a marked open
+    /// definition keeps the definition's members; one of a registered service definition gets the registered
+    /// implementation instantiated with the same arguments, when they satisfy its constraints (DI's
+    /// implementationType.MakeGenericType(serviceType.GenericTypeArguments)).
+    /// </summary>
+    private bool CloseOpenGenericRegistrations()
+    {
+        var any = false;
+        for (; _closedServicesScanned < _typeMts.Count; _closedServicesScanned++)
+        {
+            if (_typeMts[_closedServicesScanned].Type is not INamedTypeSymbol { IsGenericType: true } closedType
+                || closedType.IsDefinition || TypeSubstitution.IsOpen(closedType))
+                continue;
+            if (_nullabilityQueried && _damMarks.TryGetValue(closedType, out var describedKinds))
+            {
+                MarkDynamicallyAccessed(closedType.OriginalDefinition, describedKinds);
+                any = true;
+            }
+            if (_damMarks.TryGetValue(closedType.OriginalDefinition, out var definitionKinds))
+            {
+                MarkDynamicallyAccessed(closedType, definitionKinds);
+                any = true;
+            }
+            if (_openNamed.TryGetValue(closedType.OriginalDefinition, out var openNames))
+                foreach (var (namedKinds, name) in openNames.ToList())
+                {
+                    MarkDynamicallyAccessed(closedType, namedKinds, name);
+                    any = true;
+                }
+            if (!_openGenericPairs.TryGetValue(closedType.OriginalDefinition, out var implementations)) continue;
+            foreach (var (implementation, kinds) in implementations)
+            {
+                if (!SatisfiesConstraints(implementation, closedType.TypeArguments)) continue;
+                // A bounded nesting depth keeps a registration from instantiating itself forever.
+                if (closedType.TypeArguments.Any(a => ReflectionNestingDepth(a) > 4)) continue;
+                var closed = implementation.Construct([.. closedType.TypeArguments]);
+                try
+                {
+                    TypeMethodTable(closed, null!);
+                    MarkDynamicallyAccessed(closed, kinds);
+                    any = true;
+                }
+                catch (CompileError) { } // not representable: MakeGenericType throws NotSupportedException at run time
+            }
+        }
+        return any;
+    }
+
+    private static int ReflectionNestingDepth(ITypeSymbol type) => type is INamedTypeSymbol { IsGenericType: true } n
+        ? 1 + n.TypeArguments.Select(ReflectionNestingDepth).DefaultIfEmpty(0).Max() : type is IArrayTypeSymbol a ? ReflectionNestingDepth(a.ElementType) : 0;
+
+    /// <summary>The CLR's constraint checks (class, struct, new(), base types and interfaces), as MakeGenericType applies them.</summary>
+    private bool SatisfiesConstraints(INamedTypeSymbol definition, ImmutableArray<ITypeSymbol> arguments)
+    {
+        var subst = TypeSubstitution.Identity.With(definition.TypeParameters, arguments, Compilation);
+        for (var i = 0; i < definition.TypeParameters.Length; i++)
+        {
+            var p = definition.TypeParameters[i];
+            var a = arguments[i];
+            if (p.HasReferenceTypeConstraint && !a.IsReferenceType) return false;
+            if (p.HasValueTypeConstraint && (!a.IsValueType || TypeMapper.IsNullable(a))) return false;
+            if (p.HasUnmanagedTypeConstraint && !a.IsUnmanagedType) return false;
+            if (p.HasConstructorConstraint && !a.IsValueType
+                && (a.IsAbstract || a is not INamedTypeSymbol { InstanceConstructors: var ctors } || !ctors.Any(c => c.Parameters.IsEmpty && c.DeclaredAccessibility == Accessibility.Public)))
+                return false;
+            foreach (var constraint in p.ConstraintTypes)
+            {
+                var conversion = ((Microsoft.CodeAnalysis.CSharp.CSharpCompilation)Compilation).ClassifyConversion(a, subst.Apply(constraint));
+                if (!(conversion.IsIdentity || conversion.IsReference || conversion.IsBoxing)) return false;
+            }
+        }
+        return true;
+    }
+
+    // ======================================================================================
+    // Describing the marked types
+    // ======================================================================================
+
+    /// <summary>Describes newly marked types; true when anything was created (the worklists must drain again).</summary>
+    private bool EmitReflectionMetadata()
+    {
+        var rooted = CloseReflectionInstantiations();
+        if (_reflectionTable.IsNull && _delegateMethodTable.IsNull && _virtualDelegateMethodTable.IsNull) return DescribeDelegateSignatures() | rooted;
+        var any = rooted | CloseOpenGenericRegistrations() | DescribeDelegateMethods() | DescribeDelegateSignatures();
+        if (_reflectionTable.IsNull) return any;
+        any |= DescribeTypeAttributes();
+        if (_replayEvents)
+        {
+            _replayEvents = false;
+            foreach (var (marked, kinds) in _damMarks)
+                if ((kinds & DamEvents) != 0) _damQueue.Enqueue(marked);
+            foreach (var (marked, names) in _damNames)
+                foreach (var (kinds, name) in names)
+                    if ((kinds & DamEvents) != 0) _damNamedQueue.Enqueue((marked, kinds, name));
+        }
+        while (_damQueue.TryDequeue(out var type))
+        {
+            any = true;
+            try { Describe(type, _damMarks[type]); }
+            catch (CompileError error) { Errors.Add(error); }
+        }
+        while (_damNamedQueue.TryDequeue(out var named))
+        {
+            any = true;
+            try { Describe(named.Type, named.Kinds, named.Name); }
+            catch (CompileError error) { Errors.Add(error); }
+        }
+        return any;
+    }
+
+    private bool _nullabilityQueried;
+
+    /// <summary>
+    /// The program uses NullabilityInfoContext, which reads the open generic definition's members (the declared types in terms of its
+    /// type parameters) of every constructed generic type it is asked about: those definitions are described like their instantiations.
+    /// </summary>
+    internal void NoteNullabilityQueried()
+    {
+        if (_nullabilityQueried) return;
+        if (s_traceDam) Console.Error.WriteLine("[csharpc] NullabilityInfoContext is used: open generic definitions are described");
+        _nullabilityQueried = true;
+        _closedServicesScanned = 0;
+        // Open definitions marked before this (typeof(G<>) passed to an annotated Type) were skipped: describe them now.
+        foreach (var marked in _damMarks.Keys)
+            if (marked is INamedTypeSymbol { IsGenericType: true, IsDefinition: true }) _damQueue.Enqueue(marked);
+        ReflectionTable();
+    }
+
+    private bool _eventsQueried, _replayEvents;
+
+    /// <summary>The program calls Type.GetEvent/GetEvents: events are described (also for what was marked before).</summary>
+    internal void NoteEventsQueried()
+    {
+        if (_eventsQueried) return;
+        _eventsQueried = true;
+        _replayEvents = true;
+        ReflectionTable();
+    }
+
+    private void Describe(ITypeSymbol type, int kinds)
+    {
+        // Members listed by name first: list everything again in RuntimeType's order, then the named ones not
+        // covered (a GetMethod("Name") on kinds still described by name only).
+        if (_reflectionEntries.TryGetValue(type, out var entry) && entry.Described != entry.Complete)
+        {
+            entry.Constructors.Clear();
+            entry.Methods.Clear();
+            entry.Properties.Clear();
+            entry.Fields.Clear();
+            entry.Events.Clear();
+            entry.Listed.Clear();
+            entry.ListedBackingFields.Clear();
+            entry.Described = entry.Complete = 0;
+            Describe(type, kinds, null);
+            foreach (var (namedKinds, name) in _damNames.GetValueOrDefault(type) ?? []) Describe(type, namedKinds, name);
+            return;
+        }
+        Describe(type, kinds, null);
+    }
+
+    // ======================================================================================
+    // A type's own custom attributes (Type.GetCustomAttributes/GetCustomAttributesData/IsDefined)
+    // ======================================================================================
+    // Once the program asks a Type for its attributes, the types reflection can see get them
+    // (CSRT_RI_ATTRIBUTES, possibly an empty list): the program's own types, the types kept for
+    // [DynamicallyAccessedMembers], and every generic parameter (dependency injection reads the annotations
+    // of open generics' parameters; a parameter without an entry has none). Other types have no entry and
+    // the query throws NotSupportedException, as their attribute classes aren't compiled in. Where csharpc
+    // can't know the exact list .NET returns, the entry says so (CSRT_RI_ATTRIBUTES_UNKNOWN) and the query
+    // throws rather than answering with a different list.
+
+    private const uint RiAttributes = 16, RiAttributesUnknown = 128, RiNullableExplicit = 4096, RiFieldsHidden = 8192;
+    private bool _typeAttributesQueried;
+    private int _typeAttributesScanned;
+
+    internal void NoteTypeAttributesQueried()
+    {
+        _typeAttributesQueried = true;
+        ReflectionTable();
+    }
+
+    private bool DescribeTypeAttributes()
+    {
+        if (!_typeAttributesQueried) return false;
+        var any = false;
+        for (; _typeAttributesScanned < _typeMts.Count; _typeAttributesScanned++)
+        {
+            var (mt, described) = _typeMts[_typeAttributesScanned];
+            ITypeSymbol key;
+            List<AttributeInstance>? attributes;
+            var synthesizedUnknown = false;
+            var explicitNullable = false;
+            switch (described)
+            {
+                case INamedTypeSymbol named when DescribesOwnAttributes(named) && ((IsProgramType(named) && !CoreLib.IsCoreLib(named)) || IsIlLibraryType(named)):
+                    key = named;
+                    attributes = Decoded(() => { var list = TypeAttributeInstances(named.OriginalDefinition, out var unknown); synthesizedUnknown = unknown; return list; });
+                    break;
+                case GenericParameter parameter:
+                    key = parameter.Parameter;
+                    attributes = Decoded(() => GenericParameterAttributeInstances(parameter.Parameter));
+                    explicitNullable = attributes is not null && parameter.Parameter.ContainingSymbol is INamedTypeSymbol parameterOwner
+                        && ((ExplicitInfoOfMember(parameter.Parameter) is not null && AnnotationsEnabled(parameterOwner)) || IsFrameworkReferenceType(parameterOwner));
+                    break;
+                default:
+                    continue;
+            }
+            if (attributes is { Count: 0 } && key is ITypeParameterSymbol) continue;
+            if (!_reflectionEntries.TryGetValue(key, out var entry))
+            {
+                entry = new ReflectionEntry { Type = key, Mt = mt };
+                _reflectionEntries[key] = entry;
+                _reflectionOrder.Add(entry);
+            }
+            SetTypeAttributes(entry, attributes, synthesizedUnknown);
+            if (explicitNullable) entry.Described |= RiAttributesUnknown | RiNullableExplicit; // a list only the nullability reader may use
+            any = true;
+        }
+        // Types kept for [DynamicallyAccessedMembers] (whenever their entry appeared).
+        for (var i = 0; i < _reflectionOrder.Count; i++)
+        {
+            var entry = _reflectionOrder[i];
+            if ((entry.Described & (RiAttributes | RiAttributesUnknown)) != 0 || entry.Type is not INamedTypeSymbol named) continue;
+            if (named.IsAnonymousType)
+            {
+                // csc gives an anonymous type [CompilerGenerated] and [DebuggerDisplay]: csharpc lists only the first, so the program's own query is the
+                // explicit error and the framework's gets [CompilerGenerated] (System.Text.Json looks for its own attributes; TraceLogging's Write<T>
+                // takes a [CompilerGenerated] type as an anonymous payload).
+                SetTypeAttributes(entry, PseudoAttribute("System.Runtime.CompilerServices.CompilerGeneratedAttribute") is { } generated ? [generated] : [], synthesizedUnknown: true);
+                any = true;
+                continue;
+            }
+            // A type of the CoreLib slice (the framework's IL, CsharpcUpstream.dll) carries the attributes the slicer keeps ([EventData] on the event
+            // counters' payloads, which TraceLogging asks for): a partial list, so only the framework's own queries read it.
+            var slice = (named.ContainingNamespace?.ToDisplayString() ?? "").StartsWith(Frontend.UpstreamSlice.Prefix + ".", StringComparison.Ordinal);
+            if (!DescribesOwnAttributes(named) || CoreLib.IsCoreLib(named) && !slice) continue;
+            var unknownSynthesized = false;
+            var list = Decoded(() => { var l = TypeAttributeInstances(named.OriginalDefinition, out var unknown); unknownSynthesized = unknown; return l; });
+            SetTypeAttributes(entry, list, unknownSynthesized || slice);
+            any = true;
+        }
+        return any;
+    }
+
+    /// <summary>A type of the program's own code: from its sources, or from its assembly when it is given as IL.</summary>
+    private bool IsProgramType(INamedTypeSymbol type) =>
+        type.OriginalDefinition.Locations.Any(l => l.IsInSource) || (MainIl is not null && Il.OwnerOf(type.OriginalDefinition) == MainIl);
+
+    /// <summary>A type of an IL assembly that is neither the program's nor System.Private.CoreLib (a package, the shared framework's libraries): its attributes are in its metadata.</summary>
+    private bool IsIlLibraryType(INamedTypeSymbol type) => !IsShadowedIlType(type) && Il.OwnerOf(type.OriginalDefinition) is { IsCoreLib: false };
+
+    private static bool DescribesOwnAttributes(INamedTypeSymbol type) =>
+        type.TypeKind is TypeKind.Class or TypeKind.Struct or TypeKind.Interface or TypeKind.Enum or TypeKind.Delegate && !type.IsAnonymousType && !type.IsTupleType;
+
+    /// <summary>
+    /// A Type argument of an attribute whose constructor parameter is [DynamicallyAccessedMembers] keeps the members that annotation names, as
+    /// NativeAOT roots them: `[TypeConverter(typeof(PointConverter))]` on a type keeps PointConverter's constructor for the TypeDescriptor
+    /// that creates it from the attribute's type name.
+    /// </summary>
+    private void KeepAttributeArguments(List<AttributeInstance> attributes)
+    {
+        foreach (var attribute in attributes)
+        {
+            // TypeConverterAttribute(string typeName): System.Drawing.Primitives names its converters this way ("System.Drawing.PointConverter,
+            // System.Drawing, ..."), which TypeDescriptor resolves by name and creates. The type is looked up by its name alone (the assembly
+            // part is the one the type was forwarded from) and kept as the Type overload keeps it.
+            if (attribute.Constructor.ContainingType is { Name: "TypeConverterAttribute", ContainingNamespace: { Name: "ComponentModel", ContainingNamespace.Name: "System" } }
+                && attribute.Fixed is [{ Value: string converterName }]
+                && Compilation.GetTypeByMetadataName(converterName.Split(',')[0].Trim()) is { } converter)
+                MarkDynamicallyAccessed(converter, DamConstructors);
+            var parameters = attribute.Constructor.OriginalDefinition.Parameters;
+            for (var i = 0; i < attribute.Fixed.Length && i < parameters.Length; i++)
+                if (attribute.Fixed[i].Value is ITypeSymbol type && DamKindsOf(parameters[i].GetAttributes()) is var kinds and not 0)
+                    MarkDynamicallyAccessed(type, kinds);
+        }
+    }
+
+    private void SetTypeAttributes(ReflectionEntry entry, List<AttributeInstance>? attributes, bool synthesizedUnknown = false)
+    {
+        if (attributes is null) entry.Described |= RiAttributesUnknown;
+        else
+        {
+            // Only for the types reflection is expected to look into (the program's, those kept for [DynamicallyAccessedMembers]): every IL library
+            // type's attributes are described once the program asks for any, and rooting what their arguments name (each [DebuggerTypeProxy]'s
+            // proxy with all its members) made csharpc's own compile run out of memory.
+            if (entry.Type is INamedTypeSymbol described && (IsProgramType(described) || _damMarks.ContainsKey(described) || _damMarks.ContainsKey(described.OriginalDefinition)))
+                KeepAttributeArguments(attributes);
+            // The declared attributes are exact; the list's count word says csc synthesizes more (Nullable, ...), which
+            // makes the untyped queries and those for System attributes throw while a program's own attributes stay exact.
+            // NullabilityInfoContext keeps reading the list as it did before the bit was written (#199 is about the program's own
+            // untyped queries): the nullable part of a type list is csharpc's model of csc's [NullableContext]/[Nullable].
+            entry.Attributes = synthesizedUnknown ? Attributes(new AttributeSet(attributes, 0, true, NullableExplicit: true)) : Attributes(attributes);
+            entry.Described |= RiAttributes;
+            if (synthesizedUnknown && entry.Type is INamedTypeSymbol frameworkType && IsFrameworkReferenceType(frameworkType)) entry.Described |= RiAttributesUnknown | RiNullableExplicit;
+            entry.InheritedAttributes = !synthesizedUnknown && entry.Type is INamedTypeSymbol { TypeKind: TypeKind.Class } named ? InheritedTypeAttributes(named, attributes) : null;
+        }
+    }
+
+    /// <summary>
+    /// What Type.GetCustomAttributes(inherit: true) lists for a class: its own attributes, then those of its base classes whose
+    /// attribute class is [AttributeUsage(Inherited = true)] (not repeated when it does not AllowMultiple). Null when a base's list is
+    /// not known exactly (the run-time query then reports it).
+    /// </summary>
+    private List<AttributeRecordData>? InheritedTypeAttributes(INamedTypeSymbol type, List<AttributeInstance> own)
+    {
+        var list = new List<AttributeInstance>(own);
+        for (var b = type.BaseType; b is not null && b.SpecialType != SpecialType.System_Object; b = b.BaseType)
+        {
+            if (!IsProgramType(b)) break; // a library base: csharpc keeps no attributes for it (the run-time query treats it as having none)
+            var unknown = false;
+            var baseList = Decoded(() => { var l = TypeAttributeInstances(b.OriginalDefinition, out var u); unknown = u; return l; });
+            if (baseList is null || unknown) return null;
+            foreach (var a in baseList)
+            {
+                var attributeClass = a.Constructor.ContainingType;
+                if (!IsInheritedAttribute(attributeClass)) continue;
+                if (!IsAllowMultipleAttribute(attributeClass) && list.Any(x => SymbolEqualityComparer.Default.Equals(x.Constructor.ContainingType, attributeClass))) continue;
+                list.Add(a);
+            }
+        }
+        return Attributes(list);
+    }
+
+    /// <summary>An attribute csharpc can't decode yet (a typeof argument it can't represent...) makes the list unknown.</summary>
+    private static List<AttributeInstance>? Decoded(Func<List<AttributeInstance>?> decode)
+    {
+        try { return decode(); }
+        catch (CompileError) { return null; }
+    }
+
+    /// <summary>A type definition's attributes as RuntimeType reports them; null when csharpc can't know them exactly.</summary>
+    private List<AttributeInstance>? TypeAttributeInstances(INamedTypeSymbol definition, out bool synthesizedUnknown)
+    {
+        synthesizedUnknown = false;
+        var il = definition.MetadataToken != 0 ? Il.OwnerOf(definition) : null;
+        if (il is not null)
+        {
+            // [ComImport] is a pseudo-attribute CoreCLR adds to the list that csharpc does not model. [Serializable] is one too, after the
+            // declared attributes (typeof(Point).GetCustomAttributes(): TypeForwardedFrom, TypeConverter, Serializable).
+            var flags = il.AttributesOf(definition);
+            if ((flags & System.Reflection.TypeAttributes.Import) != 0) return null;
+            var listed = DecodeAttributes(il, il.TypeDefinitionOf(definition).GetCustomAttributes(), IlGenericContext.For(definition)).ToList();
+            if ((flags & System.Reflection.TypeAttributes.Serializable) != 0)
+            {
+                var serializable = Compilation.GetTypeByMetadataName("System.SerializableAttribute")?.InstanceConstructors.FirstOrDefault(c => c.Parameters.IsEmpty);
+                if (serializable is null) return null;
+                listed.Add(new AttributeInstance(serializable, [], []));
+            }
+            return listed;
+        }
+        // Reference-assembly types (the BCL): Roslyn hides the attributes the compiler decodes, and reference
+        // assemblies differ from the implementation .NET loads.
+        if (definition.MetadataToken != 0 || !definition.Locations.Any(l => l.IsInSource))
+        {
+            // A BCL type: its nullable attributes come from the implementation assembly, the rest of its list is unknown.
+            if (FrameworkTypeNullable(definition) is { } frameworkList) { synthesizedUnknown = true; return frameworkList; }
+            return null;
+        }
+        // Source types: Roslyn's symbols omit the attributes the compiler synthesizes into metadata.
+        synthesizedUnknown = SynthesizesTypeAttributes(definition);
+        // [StructLayout] is the type's layout flag, not a listed attribute. [NullableContext] and [Nullable] come first.
+        var declared = definition.GetAttributes().Where(a => !IsUnlistedAttribute(a)).Select(FromAttributeData).OfType<AttributeInstance>().ToList();
+        if (NullableTypeAttributes(definition) is { } nullable) declared.InsertRange(0, nullable);
+        // A type that declares `required` members is marked [RequiredMember] (after the nullable ones).
+        if (definition.GetMembers().Any(m => m is IPropertySymbol { IsRequired: true } or IFieldSymbol { IsRequired: true }) && RequiredMemberInstance() is { } required) declared.Add(required);
+        return declared;
+    }
+
+    /// <summary>Whether Roslyn emits attributes for a source type that its symbol doesn't list (Nullable, DefaultMember, Extension, IsReadOnly...).</summary>
+    private bool SynthesizesTypeAttributes(INamedTypeSymbol type)
+    {
+        if (type.IsRecord || type.IsReadOnly || type.IsRefLikeType || type.IsSerializable || type.IsImplicitlyDeclared) return true;
+        if (type.GetMembers().Any(m => m is IPropertySymbol { IsIndexer: true } or IMethodSymbol { IsExtensionMethod: true }))
+            return true;
+        // Nullable annotations in the declaration become [NullableContext]/[Nullable] attributes: on the type when its base
+        // class or members mention reference types.
+        return !NullableOf(type).Exact && TypeHasNullableAttributes(type);
+    }
+
+    /// <summary>A generic parameter's attributes; null when csharpc can't know them exactly.</summary>
+    private List<AttributeInstance>? GenericParameterAttributeInstances(ITypeParameterSymbol parameter)
+    {
+        var owner = parameter.ContainingSymbol.OriginalDefinition;
+        var il = owner.MetadataToken != 0 ? Il.OwnerOf(owner) : null;
+        if (il is not null)
+        {
+            var handles = owner is INamedTypeSymbol type ? il.TypeDefinitionOf(type).GetGenericParameters() : il.MethodDefinitionOf((IMethodSymbol)owner).GetGenericParameters();
+            var row = il.Reader.GetGenericParameter(handles[parameter.Ordinal]);
+            return DecodeAttributes(il, row.GetCustomAttributes(), owner is INamedTypeSymbol t ? IlGenericContext.For(t) : IlGenericContext.For((IMethodSymbol)owner)).ToList();
+        }
+        if (owner.MetadataToken != 0 || !owner.Locations.Any(l => l.IsInSource))
+            return owner is INamedTypeSymbol frameworkOwner && FrameworkGenericParameterNullable(frameworkOwner, parameter.Ordinal) is { } frameworkList ? frameworkList : null;
+        // Source: [Nullable] where the parameter's value differs from the context (ModuleCodeGen.NullableAttributes.cs).
+        if (NullableGenericParameterAttributes(parameter) is { } nullable)
+            return [.. nullable, .. parameter.GetAttributes().Select(FromAttributeData).OfType<AttributeInstance>()];
+        // A parameter of a record or a type with a primary constructor: its byte is known, csc's omission of it (it equals the context) is not.
+        if (owner is INamedTypeSymbol explicitOwner && ExplicitInfoOfMember(parameter) is not null && AnnotationsEnabled(explicitOwner))
+        {
+            try { return [NullableInstance([TypeParameterValue(parameter, true, explicitOwner)])!, .. parameter.GetAttributes().Select(FromAttributeData).OfType<AttributeInstance>()]; }
+            catch (NullableUnsupported) { }
+        }
+        // Otherwise [Nullable] on constrained or annotated parameters is synthesized.
+        if (parameter.HasNotNullConstraint || parameter.ConstraintTypes.Length > 0
+            || (AnnotationsEnabled(owner) && !parameter.HasValueTypeConstraint && !parameter.HasUnmanagedTypeConstraint)
+            || (owner is INamedTypeSymbol ownerType ? SynthesizesTypeAttributes(ownerType) : owner.ContainingType is { } c && SynthesizesTypeAttributes(c)))
+            return null;
+        return parameter.GetAttributes().Select(FromAttributeData).OfType<AttributeInstance>().ToList();
+    }
+
+    /// <summary>Lists the members <paramref name="kinds"/> names; with <paramref name="name"/>, only those called that.</summary>
+    private void Describe(ITypeSymbol type, int kinds, string? name)
+    {
+        if (type is not INamedTypeSymbol named || named.TypeKind is TypeKind.Error) return;
+        CheckNotCanonical(type, "reflection metadata");
+        var real = RealType(named) as INamedTypeSymbol ?? named;
+        if (!_reflectionEntries.TryGetValue(type, out var entry))
+        {
+            entry = new ReflectionEntry { Type = type, Mt = MetadataMethodTable(type) };
+            _reflectionEntries[type] = entry;
+            _reflectionOrder.Add(entry);
+        }
+        // Open definitions (typeof(Impl<>)) list no members: their instantiations do.
+        if (named.IsDefinition && named.IsGenericType && !_nullabilityQueried) return;
+        uint wanted = ((kinds & DamPublicConstructors) != 0 ? RiPublicConstructors : 0) | ((kinds & DamNonPublicConstructors) != 0 ? RiNonPublicConstructors : 0)
+            | ((kinds & DamPublicMethods) != 0 ? RiPublicMethods : 0) | ((kinds & DamNonPublicMethods) != 0 ? RiNonPublicMethods : 0)
+            | ((kinds & DamPublicProperties) != 0 ? RiPublicProperties : 0) | ((kinds & DamNonPublicProperties) != 0 ? RiNonPublicProperties : 0)
+            | ((kinds & DamPublicFields) != 0 ? RiPublicFields : 0) | ((kinds & DamNonPublicFields) != 0 ? RiNonPublicFields : 0)
+            | ((kinds & DamPublicEvents) != 0 ? RiPublicEvents : 0) | ((kinds & DamNonPublicEvents) != 0 ? RiNonPublicEvents : 0);
+        // Events are described only for programs that read them (Type.GetEvent/GetEvents): like the table itself, they
+        // cost nothing otherwise. NoteEventsQueried replays what was marked before the first such call.
+        if (!_eventsQueried) wanted &= ~(RiPublicEvents | RiNonPublicEvents);
+        var added = wanted & ~entry.Complete;
+        if (name is null) added &= ~entry.Described;
+        if (added == 0) return;
+        entry.Described |= added;
+        if (name is null) entry.Complete |= added;
+        bool Wanted(ISymbol member, uint publicBit, uint nonPublicBit) =>
+            (added & (member.DeclaredAccessibility == Accessibility.Public ? publicBit : nonPublicBit)) != 0
+            && (name is null || member.MetadataName == name) && !entry.Listed.Contains(member);
+        foreach (var ctor in real.InstanceConstructors)
+        {
+            if (ctor.IsImplicitlyDeclared && real.IsValueType) continue; // a struct's default constructor isn't metadata
+            if (name is null && Wanted(ctor, RiPublicConstructors, RiNonPublicConstructors) && entry.Listed.Add(ctor))
+                entry.Constructors.Add(MethodRecord(ctor, invoker: true));
+        }
+        // The type initializer is a (static, private) constructor in metadata: GetConstructors(Static | NonPublic)
+        // and TypeInfo.DeclaredConstructors list it. Not invocable, as in .NET.
+        foreach (var cctor in real.StaticConstructors)
+            if (name is null && Wanted(cctor, RiPublicConstructors, RiNonPublicConstructors) && entry.Listed.Add(cctor))
+                entry.Constructors.Add(MethodRecord(cctor, invoker: false));
+        if ((added & (RiPublicProperties | RiNonPublicProperties)) != 0) DescribeProperties(entry, real, added, name);
+        if ((added & (RiPublicFields | RiNonPublicFields)) != 0) DescribeFields(entry, real, added, name);
+        if ((added & (RiPublicEvents | RiNonPublicEvents)) != 0) DescribeEvents(entry, real, added, name);
+        if ((added & (RiPublicMethods | RiNonPublicMethods)) == 0) return;
+        // Local functions and lambdas that use `this` are non-public methods csc adds to a type (and its subtypes see the
+        // internal ones); Roslyn doesn't list them, so a list of the non-public methods would be short.
+        if (name is null && (added & RiNonPublicMethods) != 0)
+            for (INamedTypeSymbol? t = real; t is not null; t = t.BaseType)
+                if (t.OriginalDefinition.Locations.Any(l => l.IsInSource) && HasCompilerGeneratedMethods(t.OriginalDefinition))
+                {
+                    added &= ~RiNonPublicMethods;
+                    entry.Described &= ~RiNonPublicMethods;
+                    entry.Complete &= ~RiNonPublicMethods;
+                    break;
+                }
+        // Declared methods, then inherited ones not overridden (RuntimeType's order: most derived first).
+        var seen = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
+        foreach (var listed in entry.Methods) seen.Add(ClassLayout.RootOf(listed.Method.OriginalDefinition));
+        for (INamedTypeSymbol? t = real; t is not null; t = t.BaseType)
+        {
+            foreach (var m in t.GetMembers().OfType<IMethodSymbol>())
+            {
+                if (m.MethodKind is not (MethodKind.Ordinary or MethodKind.PropertyGet or MethodKind.PropertySet
+                        or MethodKind.EventAdd or MethodKind.EventRemove or MethodKind.UserDefinedOperator or MethodKind.Conversion
+                        or MethodKind.ExplicitInterfaceImplementation or MethodKind.DelegateInvoke))
+                    continue;
+                if (!SymbolEqualityComparer.Default.Equals(t, real) && m.DeclaredAccessibility == Accessibility.Private) continue;
+                if (!Wanted(m, RiPublicMethods, RiNonPublicMethods)) continue;
+                var root = ClassLayout.RootOf(m.OriginalDefinition);
+                if ((m.IsVirtual || m.IsOverride || m.IsAbstract) && !seen.Add(root)) continue; // overridden lower down
+                MethodRecordData record;
+                try { record = MethodRecord(m, invoker: true, lazy: true); }
+                catch (CompileError error)
+                {
+                    if (s_traceDam) Console.Error.WriteLine($"[csharpc] cannot describe {m} of {real}: {error.Message}");
+                    // A method csharpc can't describe (a parameter of a type it doesn't support, such as Half in a
+                    // Razor slice's Write overloads): listing methods of that visibility throws instead of omitting it.
+                    var bit = m.DeclaredAccessibility == Accessibility.Public ? RiPublicMethods : RiNonPublicMethods;
+                    entry.Described &= ~bit;
+                    entry.Complete &= ~bit;
+                    added &= ~bit;
+                    continue;
+                }
+                entry.Listed.Add(m);
+                entry.Methods.Add(record);
+            }
+        }
+    }
+
+    /// <summary>Declared properties, then inherited ones not overridden; public when an accessor is (RuntimePropertyInfo's rule).</summary>
+    private void DescribeProperties(ReflectionEntry entry, INamedTypeSymbol real, uint added, string? name)
+    {
+        var seen = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
+        foreach (var listed in entry.Properties) seen.Add(PropertyRoot(listed.Property));
+        for (INamedTypeSymbol? t = real; t is not null; t = t.BaseType)
+        {
+            foreach (var p in t.GetMembers().OfType<IPropertySymbol>())
+            {
+                if (name is not null && p.MetadataName != name) continue;
+                bool isPublic = p.GetMethod?.DeclaredAccessibility == Accessibility.Public || p.SetMethod?.DeclaredAccessibility == Accessibility.Public;
+                if (!SymbolEqualityComparer.Default.Equals(t, real) && !isPublic
+                    && (p.GetMethod?.DeclaredAccessibility ?? Accessibility.Private) == Accessibility.Private
+                    && (p.SetMethod?.DeclaredAccessibility ?? Accessibility.Private) == Accessibility.Private)
+                    continue; // inherited private properties aren't listed
+                if ((added & (isPublic ? RiPublicProperties : RiNonPublicProperties)) == 0) continue;
+                if (!seen.Add(PropertyRoot(p))) continue; // overridden lower down
+                var definition = p.OriginalDefinition;
+                var il = definition.MetadataToken != 0 ? Il.OwnerOf(definition) : null;
+                var attributes = il is not null
+                    ? new AttributeSet(DecodeAttributes(il, il.PropertyDefinitionOf(definition).GetCustomAttributes(), IlGenericContext.For(definition.ContainingType)).ToList(), 0, false)
+                    : SourcePropertyAttributes(definition);
+                uint flags = (isPublic ? 1u : 0u) | (p.IsStatic ? 2u : 0u) | (p.RefKind != RefKind.None ? 4u /* CSRT_PROPERTY_BYREF */ : 0u)
+                    | (HasModReqIn(p.RefCustomModifiers) ? 8u /* CSRT_PROPERTY_MODREQ_IN */ : 0u);
+                entry.Properties.Add(new PropertyRecordData(p, CString(p.MetadataName), MetadataMethodTable(DynamicErasure.Erase(p.Type, Compilation)),
+                    p.GetMethod is { } getter ? MethodRecord(getter, invoker: true) : null,
+                    p.SetMethod is { } setter ? MethodRecord(setter, invoker: true) : null, Attributes(attributes), flags));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Declared fields, then the non-private fields of base types (RuntimeType's
+    /// PopulateFields). A reference-assembly type in the chain hides its non-public fields, so those
+    /// aren't listed at all: asking for them throws instead of answering with fewer fields than .NET.
+    /// </summary>
+    private void DescribeFields(ReflectionEntry entry, INamedTypeSymbol real, uint added, string? name)
+    {
+        for (INamedTypeSymbol? t = real; t is not null; t = t.BaseType)
+        {
+            if (t.SpecialType is SpecialType.System_Object or SpecialType.System_ValueType or SpecialType.System_Enum) break;
+            if (t.OriginalDefinition.MetadataToken != 0 && Il.OwnerOf(t.OriginalDefinition) is null)
+            {
+                Unknown(RiNonPublicFields);
+                // Only the framework's own IL may list what is there without the hidden fields (FrameworkGetFields).
+                entry.Described |= RiFieldsHidden;
+                entry.Complete |= RiFieldsHidden;
+            }
+            var own = SymbolEqualityComparer.Default.Equals(t, real);
+            if (own && t.TypeKind == TypeKind.Enum && (added & RiPublicFields) != 0 && (name is null || name == "value__"))
+            {
+                // The enum's instance field: Roslyn has no symbol for it.
+                var underlying = t.EnumUnderlyingType!;
+                var message = $"Reading 'value__' of '{t.ToDisplayString()}' through reflection is not supported by csharpc yet.";
+                var stub = SyntheticFunction(Mangler.TypeSymbol(t, "value__$reflectget"), Llvm.FunctionType(Llvm.Ptr, Llvm.Ptr), (g, _) => g.EmitThrowingFactory(message));
+                var setStub = SyntheticFunction(Mangler.TypeSymbol(t, "value__$reflectset"), Llvm.FunctionType(Llvm.Void, Llvm.Ptr, Llvm.Ptr), (g, _) => g.EmitThrowingFactory(message));
+                entry.Fields.Add(new FieldRecordData(CString("value__"), MetadataMethodTable(t), MetadataMethodTable(underlying), stub, setStub, [], 0x606));
+            }
+            // CoreCLR's order: instance fields, then static ones (its FieldDescs), then constants (metadata only).
+            foreach (var member in FieldMembersInOrder(t))
+            {
+                if (member is IEventSymbol fieldLike)
+                {
+                    // The compiler-generated private backing field of a field-like event: Roslyn hides it, .NET lists it.
+                    if (name is not null && fieldLike.MetadataName != name) continue;
+                    var eventBit = EventBackingFieldBit(fieldLike);
+                    if (!own && eventBit == RiNonPublicFields && EventBackingFieldIsPrivate(fieldLike)) continue; // inherited private fields aren't listed
+                    if ((added & eventBit) == 0 || entry.ListedBackingFields.Contains(fieldLike)) continue;
+                    FieldRecordData? backing = null;
+                    try { backing = EventBackingFieldRecord(fieldLike); }
+                    catch (CompileError) { }
+                    if (backing is null)
+                    {
+                        Unknown(eventBit); // listing that kind throws instead of omitting the field
+                        continue;
+                    }
+                    entry.ListedBackingFields.Add(fieldLike);
+                    entry.Fields.Add(backing);
+                    continue;
+                }
+                var f = (IFieldSymbol)member;
+                if (name is not null && f.MetadataName != name) continue;
+                if (!own && f.DeclaredAccessibility == Accessibility.Private) continue;
+                var bit = f.DeclaredAccessibility == Accessibility.Public ? RiPublicFields : RiNonPublicFields;
+                if ((added & bit) == 0 || entry.Listed.Contains(f)) continue;
+                FieldRecordData? record = null;
+                if (!f.IsFixedSizeBuffer && !f.Type.IsRefLikeType && f.RefKind == RefKind.None && f.Type is not (IPointerTypeSymbol or IFunctionPointerTypeSymbol))
+                    try { record = FieldRecord(f); }
+                    catch (CompileError) { }
+                if (record is null)
+                {
+                    Unknown(bit); // a field csharpc can't describe: listing that kind throws instead of omitting it
+                    continue;
+                }
+                entry.Listed.Add(f);
+                entry.Fields.Add(record);
+            }
+        }
+
+        void Unknown(uint bit)
+        {
+            entry.Described &= ~bit;
+            entry.Complete &= ~bit;
+            added &= ~bit;
+        }
+    }
+
+    /// <summary>
+    /// A type's fields and the field-like events (standing for their backing fields) in CoreCLR's order: instance
+    /// fields, static ones, constants, each in declaration order (metadata order for IL types, where an event's
+    /// backing field is the FieldDef named like it).
+    /// </summary>
+    private List<ISymbol> FieldMembersInOrder(INamedTypeSymbol type)
+    {
+        var il = type.OriginalDefinition.MetadataToken != 0 ? Il.OwnerOf(type.OriginalDefinition) : null;
+        var items = new List<(ISymbol Member, int Class, int Order)>();
+        int position = 0;
+        foreach (var member in type.GetMembers())
+        {
+            position++;
+            if (member is IFieldSymbol f)
+            {
+                var row = il is not null && f.OriginalDefinition.MetadataToken != 0
+                    ? MetadataTokens.GetRowNumber(MetadataTokens.EntityHandle(f.OriginalDefinition.MetadataToken)) : position;
+                items.Add((f, f.IsConst ? 2 : f.IsStatic ? 1 : 0, row));
+            }
+            else if (member is IEventSymbol e && HasEventBackingField(e, il))
+            {
+                var row = il is not null ? MetadataTokens.GetRowNumber(il.BackingFieldOf(e)!.Value.Handle) : position;
+                items.Add((e, e.IsStatic ? 1 : 0, row));
+            }
+        }
+        return items.OrderBy(i => i.Class).ThenBy(i => i.Order).Select(i => i.Member).ToList();
+    }
+
+    /// <summary>
+    /// Whether the event is field-like: csc gives it a private backing field (named like the event) of the handler type.
+    /// A source event with explicit accessors, an abstract or extern one and an interface's have none; IL events are
+    /// field-like when a field named like them exists.
+    /// </summary>
+    private bool HasEventBackingField(IEventSymbol e, IlAssembly? il)
+    {
+        if (il is not null) return il.HasBackingField(e);
+        if (e.OriginalDefinition.MetadataToken != 0) return false; // a reference assembly's: its private fields are hidden (and reported unknown)
+        if (e.IsAbstract || e.IsExtern || e.ContainingType.TypeKind == TypeKind.Interface || e.AddMethod is not { IsImplicitlyDeclared: true }) return false;
+        // Partial events (C# 14) are described by neither part's symbol alone.
+        if (e.PartialDefinitionPart is not null || e.PartialImplementationPart is not null)
+            throw CompileError.Unsupported($"reflection over the backing field of the partial event '{e}'", e);
+        return true;
+    }
+
+    /// <summary>The backing field's FieldAttributes: as csc emits it for source (private, static for a static event), metadata's for IL.</summary>
+    private uint EventBackingFieldAttributes(IEventSymbol e)
+    {
+        var definition = e.OriginalDefinition;
+        if (definition.MetadataToken != 0 && Il.OwnerOf(definition) is { } il)
+            return (uint)il.BackingFieldOf(definition)!.Value.Definition.Attributes;
+        return 1u | (e.IsStatic ? 0x10u : 0);
+    }
+
+    private bool EventBackingFieldIsPrivate(IEventSymbol e) => (EventBackingFieldAttributes(e) & 7) == 1;
+
+    private uint EventBackingFieldBit(IEventSymbol e) => (EventBackingFieldAttributes(e) & 7) == 6 ? RiPublicFields : RiNonPublicFields;
+
+    private const uint FieldAttributesUnknown = 1u << 30; // CSRT_FIELD_ATTRIBUTES_UNKNOWN
+
+    private FieldRecordData EventBackingFieldRecord(IEventSymbol e)
+    {
+        var definition = e.OriginalDefinition;
+        var il = definition.MetadataToken != 0 ? Il.OwnerOf(definition) : null;
+        uint attributes = EventBackingFieldAttributes(e);
+        List<AttributeInstance> instances;
+        if (il is not null)
+            instances = DecodeAttributes(il, il.BackingFieldOf(definition)!.Value.Definition.GetCustomAttributes(), IlGenericContext.For(definition.ContainingType)).ToList();
+        else
+        {
+            instances = [];
+            // csc puts a [Nullable] attribute on the backing field where it does on the event, before [CompilerGenerated].
+            if (NullableEventAttributes(definition) is { } nullable) instances.AddRange(nullable);
+            else if (NeedsNullableAttribute(definition)) attributes |= FieldAttributesUnknown;
+            AddCompilerGeneratedFieldAttributes(instances);
+            // `[field: X] event E;`: Roslyn's event symbol doesn't expose the attributes the field gets.
+            if (definition.DeclaringSyntaxReferences.Any(r => r.GetSyntax().AncestorsAndSelf().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.EventFieldDeclarationSyntax>()
+                    .Any(d => d.AttributeLists.Any(l => l.Target?.Identifier.IsKind(Microsoft.CodeAnalysis.CSharp.SyntaxKind.FieldKeyword) == true))))
+                attributes |= FieldAttributesUnknown;
+        }
+        return new FieldRecordData(CString(e.MetadataName), MetadataMethodTable(e.ContainingType), MetadataMethodTable(DynamicErasure.Erase(e.Type, Compilation)),
+            EventFieldAccessor(e, set: false), EventFieldAccessor(e, set: true), Attributes(instances), attributes);
+    }
+
+    /// <summary>[CompilerGenerated] and [DebuggerBrowsable(Never)]: what the compiler puts on the backing field of an auto-property or a field-like event.</summary>
+    private void AddCompilerGeneratedFieldAttributes(List<AttributeInstance> instances)
+    {
+        if (PseudoAttribute("System.Runtime.CompilerServices.CompilerGeneratedAttribute") is { } generated) instances.Add(generated);
+        if (Compilation.GetTypeByMetadataName("System.Diagnostics.DebuggerBrowsableAttribute") is { } browsable
+            && Compilation.GetTypeByMetadataName("System.Diagnostics.DebuggerBrowsableState") is { } state
+            && browsable.InstanceConstructors.FirstOrDefault(c => c.Parameters.Length == 1) is { } ctor)
+            instances.Add(new AttributeInstance(ctor, [new AttributeValue(state, 0)], []));
+    }
+
+    private LLVMValueRef EventFieldAccessor(IEventSymbol e, bool set)
+    {
+        if (_fieldAccessors.TryGetValue((e, set), out var existing)) return existing;
+        return _fieldAccessors[(e, set)] = NewEventFieldAccessor(e, set);
+    }
+
+    private LLVMValueRef NewEventFieldAccessor(IEventSymbol e, bool set)
+    {
+        var name = Mangler.TypeSymbol(e.ContainingType, e.Name + (set ? "$eventfield$reflectset" : "$eventfield$reflectget"));
+        var type = set ? Llvm.FunctionType(Llvm.Void, Llvm.Ptr, Llvm.Ptr) : Llvm.FunctionType(Llvm.Ptr, Llvm.Ptr);
+        try { return SyntheticFunction(name, type, (g, syntax) => g.EmitEventFieldAccessor(e, set, syntax)); }
+        catch (CompileError)
+        {
+            var message = $"{(set ? "Setting" : "Reading")} the backing field of the event '{e.ToDisplayString()}' through reflection is not supported by csharpc yet.";
+            return SyntheticFunction(name, type, (g, _) => g.EmitThrowingFactory(message));
+        }
+    }
+
+    /// <summary>
+    /// RuntimeType.GetEvents' list: the declared events, then those of the base types (inherited private ones aren't
+    /// listed); public when an accessor is. Hiding by name is the query's job (GetEvents drops a base event of a
+    /// name the derived type has).
+    /// </summary>
+    private void DescribeEvents(ReflectionEntry entry, INamedTypeSymbol real, uint added, string? name)
+    {
+        for (INamedTypeSymbol? t = real; t is not null; t = t.BaseType)
+        {
+            if (t.SpecialType is SpecialType.System_Object) break;
+            var own = SymbolEqualityComparer.Default.Equals(t, real);
+            foreach (var e in t.GetMembers().OfType<IEventSymbol>())
+            {
+                if (name is not null && e.MetadataName != name) continue;
+                bool isPublic = e.AddMethod?.DeclaredAccessibility == Accessibility.Public || e.RemoveMethod?.DeclaredAccessibility == Accessibility.Public;
+                bool anyVisible = isPublic || e.AddMethod?.DeclaredAccessibility is not (null or Accessibility.Private)
+                    || e.RemoveMethod?.DeclaredAccessibility is not (null or Accessibility.Private);
+                if (!own && !anyVisible) continue; // inherited private events aren't listed
+                var bit = isPublic ? RiPublicEvents : RiNonPublicEvents;
+                if ((added & bit) == 0 || entry.Listed.Contains(e)) continue;
+                EventRecordData? record = null;
+                try { record = EventRecord(e, inherited: !own); }
+                catch (CompileError) { }
+                if (record is null)
+                {
+                    // An event csharpc can't describe: listing that kind throws instead of omitting it.
+                    entry.Described &= ~bit;
+                    entry.Complete &= ~bit;
+                    added &= ~bit;
+                    continue;
+                }
+                entry.Listed.Add(e);
+                entry.Events.Add(record);
+            }
+        }
+    }
+
+    private EventRecordData EventRecord(IEventSymbol e, bool inherited)
+    {
+        var definition = e.OriginalDefinition;
+        var il = definition.MetadataToken != 0 ? Il.OwnerOf(definition) : null;
+        uint eventAttributes = 0, flags = 0;
+        List<AttributeInstance> instances;
+        if (il is not null)
+        {
+            var row = il.EventDefinitionOf(definition);
+            eventAttributes = (uint)row.Attributes;
+            instances = DecodeAttributes(il, row.GetCustomAttributes(), IlGenericContext.For(definition.ContainingType)).ToList();
+            if (row.GetAccessors().Others.Length > 0) flags |= 8; // CSRT_EVENT_HAS_OTHER_METHODS
+        }
+        else
+        {
+            instances = definition.GetAttributes().Select(FromAttributeData).OfType<AttributeInstance>().ToList();
+            // Reference-assembly events: the implementation's attributes can differ. Source events whose type needs
+            // a [Nullable] attribute csc synthesizes (Roslyn's symbols omit them) have it listed first when csharpc can reproduce it.
+            var nullable = definition.MetadataToken == 0 ? NullableEventAttributes(definition) : null;
+            if (nullable is not null) instances.InsertRange(0, nullable);
+            if (definition.MetadataToken != 0 || (nullable is null && NeedsNullableAttribute(definition))) flags |= 4; // CSRT_EVENT_ATTRIBUTES_UNKNOWN
+        }
+        // Inherited events don't expose private accessors; a virtual one stands for the override visible from the
+        // reflected type, which a C# override of an event lists as its own event instead.
+        MethodRecordData? Accessor(IMethodSymbol? m) =>
+            m is null || (inherited && m.DeclaredAccessibility == Accessibility.Private) ? null : MethodRecord(m, invoker: true, lazy: true);
+        var add = Accessor(e.AddMethod);
+        var remove = Accessor(e.RemoveMethod);
+        if (e.AddMethod?.DeclaredAccessibility == Accessibility.Public || e.RemoveMethod?.DeclaredAccessibility == Accessibility.Public) flags |= 1; // CSRT_EVENT_PUBLIC
+        if (e.IsStatic) flags |= 2; // CSRT_EVENT_STATIC
+        return new EventRecordData(e, CString(e.MetadataName), MetadataMethodTable(e.ContainingType), MetadataMethodTable(e.Type), add, remove, null,
+            Attributes(instances), flags, eventAttributes);
+    }
+
+    /// <summary>
+    /// A source event in an annotations-enabled context whose type is annotated (`event Action? E`) or that shares a
+    /// type with such events gets [Nullable]/[NullableContext] attributes from csc, which Roslyn's symbols hide.
+    /// </summary>
+    private bool NeedsNullableAttribute(IEventSymbol e)
+    {
+        // The annotations come from the syntax (codegen's compilation has the nullable context off): any reference type may carry one.
+        return AnnotationsEnabled(e) && NullableRelevant(e.Type);
+    }
+
+    private FieldRecordData FieldRecord(IFieldSymbol field)
+    {
+        var definition = field.OriginalDefinition;
+        var il = definition.MetadataToken != 0 ? Il.OwnerOf(definition) : null;
+        uint attributes;
+        AttributeSet set;
+        if (il is not null)
+        {
+            var row = il.FieldDefinitionOf(definition);
+            attributes = (uint)row.Attributes;
+            // [NonSerialized], [MarshalAs] and [FieldOffset] are pseudo-custom attributes CoreCLR adds from flags.
+            var pseudoFlags = row.Attributes.HasFlag(System.Reflection.FieldAttributes.NotSerialized) || row.Attributes.HasFlag(System.Reflection.FieldAttributes.HasFieldMarshal)
+                || row.GetOffset() != -1;
+            set = new AttributeSet(DecodeAttributes(il, row.GetCustomAttributes(), IlGenericContext.For(definition.ContainingType)).ToList(), 0, pseudoFlags);
+        }
+        else
+        {
+            attributes = field.DeclaredAccessibility switch
+            {
+                Accessibility.Private => 1u, Accessibility.ProtectedAndInternal => 2u, Accessibility.Internal => 3u,
+                Accessibility.Protected => 4u, Accessibility.ProtectedOrInternal => 5u, _ => 6u,
+            };
+            if (field.IsStatic) attributes |= 0x10;
+            if (field.IsReadOnly) attributes |= 0x20;
+            if (field.IsConst) attributes |= 0x40 | 0x8000; // Literal | HasDefault
+            if (field.IsImplicitlyDeclared && field.AssociatedSymbol is not IPropertySymbol)
+                throw CompileError.Unsupported($"reflection over the compiler-generated field '{field}'", field);
+            set = SourceFieldAttributes(definition);
+        }
+        if (field.IsVolatile) attributes |= 1u << 29; // CSRT_FIELD_VOLATILE
+        return new FieldRecordData(CString(field.MetadataName), MetadataMethodTable(field.ContainingType), MetadataMethodTable(DynamicErasure.Erase(field.Type, Compilation)),
+            FieldAccessor(field, set: false), FieldAccessor(field, set: true), Attributes(set), attributes);
+    }
+
+    /// <summary>object Get(object target) / void Set(object target, object value); one that throws when csharpc can't access the field.</summary>
+    private LLVMValueRef FieldAccessor(IFieldSymbol field, bool set)
+    {
+        if (_fieldAccessors.TryGetValue((field, set), out var existing)) return existing;
+        return _fieldAccessors[(field, set)] = NewFieldAccessor(field, set);
+    }
+
+    private readonly Dictionary<(ISymbol, bool), LLVMValueRef> _fieldAccessors = new(FieldAccessorKey.Instance);
+
+    private sealed class FieldAccessorKey : IEqualityComparer<(ISymbol Field, bool Set)>
+    {
+        public static readonly FieldAccessorKey Instance = new();
+        public bool Equals((ISymbol Field, bool Set) x, (ISymbol Field, bool Set) y) => x.Set == y.Set && SymbolEqualityComparer.Default.Equals(x.Field, y.Field);
+        public int GetHashCode((ISymbol Field, bool Set) key) => SymbolEqualityComparer.Default.GetHashCode(key.Field) * 2 + (key.Set ? 1 : 0);
+    }
+
+    private LLVMValueRef NewFieldAccessor(IFieldSymbol field, bool set)
+    {
+        var name = Mangler.TypeSymbol(field.ContainingType, field.Name + (set ? "$reflectset" : "$reflectget"));
+        var type = set ? Llvm.FunctionType(Llvm.Void, Llvm.Ptr, Llvm.Ptr) : Llvm.FunctionType(Llvm.Ptr, Llvm.Ptr);
+        // A field of an open generic type (described for NullabilityInfoContext): there is no code for it to read or write.
+        if (TypeSubstitution.IsOpen(field.ContainingType))
+        {
+            var openMessage = $"{(set ? "Setting" : "Reading")} the field '{field.ToDisplayString()}' of an open generic type through reflection is not possible.";
+            return SyntheticFunction(name, type, (g, _) => g.EmitThrowingFactory(openMessage));
+        }
+        try { return SyntheticFunction(name, type, (g, syntax) => g.EmitFieldAccessor(field, set, syntax)); }
+        catch (CompileError)
+        {
+            var message = $"{(set ? "Setting" : "Reading")} the field '{field.ToDisplayString()}' through reflection is not supported by csharpc yet.";
+            return SyntheticFunction(name, type, (g, _) => g.EmitThrowingFactory(message));
+        }
+    }
+
+    private static ISymbol PropertyRoot(IPropertySymbol p)
+    {
+        while (p.OverriddenProperty is { } overridden) p = overridden;
+        return p.OriginalDefinition;
+    }
+
+    internal MethodRecordData MethodRecord(IMethodSymbol method, bool invoker, bool lazy = false)
+    {
+        if (_methodRecords.TryGetValue(method, out var existing))
+        {
+            // A use that needs the invoker now (a property accessor's record) makes a lazily listed method's.
+            if (invoker && !lazy && (existing.InvokePending || existing.FunctionPending)) FillLazyInvoker(existing, invoke: true, function: true);
+            if (!invoker || !existing.Invoke.IsNull || existing.InvokePending) return existing;
+        }
+        var none = LlvmContext.Null(Llvm.Ptr);
+        var parameters = new List<ParameterRecordData>();
+        var definition = method.OriginalDefinition;
+        var il = definition.MetadataToken != 0 ? Il.OwnerOf(definition) : null;
+        var ilParameters = il is not null ? IlParameters(il, definition) : null;
+        // A generic method definition (typeof(C).GetMethod("M") of `void M<T>(T x)`): csharpc has no Type objects
+        // for method type parameters, so the types that mention one stay undescribed and the record is flagged
+        // (CSRT_METHOD_GENERIC_DEFINITION): reading its signature, invoking it or MakeGenericMethod throws.
+        var genericDefinition = method.IsGenericMethod && method.TypeArguments.Any(t => t is ITypeParameterSymbol { TypeParameterKind: TypeParameterKind.Method });
+        LLVMValueRef SignatureType(ITypeSymbol type) => genericDefinition && MentionsMethodTypeParameter(type) ? none : MetadataMethodTable(DynamicErasure.Erase(type, Compilation));
+        foreach (var p in method.Parameters)
+        {
+            (IlAssembly, Parameter)? row = ilParameters is not null && ilParameters.TryGetValue(p.Ordinal + 1, out var r) ? r : null;
+            uint flags = ParameterAttributesOf(p, row);
+            if (p.RefKind != RefKind.None) flags |= 1u << 17; // CSRT_PARAM_BYREF
+            if (HasModReqIn(p.RefCustomModifiers)) flags |= 1u << 18; // CSRT_PARAM_MODREQ_IN
+            var defaultValue = none;
+            if (p.HasExplicitDefaultValue)
+            {
+                flags |= 1u << 16; // CSRT_PARAM_HAS_DEFAULT
+                defaultValue = DefaultValueFactory(p);
+            }
+            var attributes = Attributes(ParameterAttributeSet(p, row));
+            parameters.Add(new ParameterRecordData(p.Name.Length == 0 ? none : CString(p.Name), SignatureType(p.Type), defaultValue, attributes, flags));
+        }
+        var invokable = invoker
+            && method.Parameters.All(p => p.RefKind == RefKind.None && p.Type is not (IPointerTypeSymbol or IFunctionPointerTypeSymbol) && !p.Type.IsRefLikeType)
+            && method.ReturnType is not (IPointerTypeSymbol or IFunctionPointerTypeSymbol) && !method.ReturnType.IsRefLikeType && method.RefKind == RefKind.None
+            && !method.IsAbstract && !(method.MethodKind == MethodKind.Constructor && method.ContainingType.IsAbstract)
+            && !TypeSubstitution.IsOpen(method);
+        var deferred = invokable && lazy;
+        var record = new MethodRecordData
+        {
+            Method = method,
+            Name = CString(method.MethodKind == MethodKind.Constructor ? ".ctor" : method.MetadataName),
+            Declaring = MetadataMethodTable(method.ContainingType),
+            ReturnType = method.ReturnsVoid || method.MethodKind == MethodKind.Constructor ? none : SignatureType(method.ReturnType),
+            Invoke = deferred ? default : invokable ? ReflectionInvoker(method) : none,
+            Function = deferred ? default : invokable ? RecordFunction(method) : none,
+            InvokePending = deferred,
+            FunctionPending = deferred,
+            OpenPending = OpenInstanceDelegatable(method),
+            Parameters = parameters,
+            Attributes = Attributes(MethodAttributeSet(method, il)),
+            ReturnAttributes = Attributes(ReturnAttributeSet(method, il, ilParameters)),
+            MethodAttributes = MethodAttributesOf(method),
+            Flags = (method.IsOverride && InheritsNoAttributes(method) ? 2u /* CSRT_METHOD_NO_INHERITED_ATTRIBUTES */ : 0)
+                | (genericDefinition ? 4u /* CSRT_METHOD_GENERIC_DEFINITION */ : 0)
+                | (method.RefKind != RefKind.None ? 8u /* CSRT_METHOD_BYREF_RETURN */ : 0)
+                | (method.IsInitOnly ? 16u /* CSRT_METHOD_INIT_ONLY */ : 0) | (HasModReqIn(method.RefCustomModifiers) ? 32u /* CSRT_METHOD_RETURN_MODREQ_IN */ : 0)
+                | (HasReturnRow(definition, ilParameters) ? 64u /* CSRT_METHOD_RETURN_ROW */ : 0),
+        };
+        // The reflection stub is a root of the program: what it calls is reachable (IL failures there are errors).
+        if (invokable && !deferred) NoteReference(method, virtualCall: method.MethodKind != MethodKind.Constructor);
+        if (deferred || record.OpenPending) _lazyInvokerRecords.Add(record);
+        return _methodRecords[method] = record;
+    }
+
+    private static bool MentionsMethodTypeParameter(ITypeSymbol type) => type switch
+    {
+        ITypeParameterSymbol { TypeParameterKind: TypeParameterKind.Method } => true,
+        IArrayTypeSymbol array => MentionsMethodTypeParameter(array.ElementType),
+        IPointerTypeSymbol pointer => MentionsMethodTypeParameter(pointer.PointedAtType),
+        INamedTypeSymbol named => named.TypeArguments.Any(MentionsMethodTypeParameter) || (named.ContainingType is { } outer && MentionsMethodTypeParameter(outer)),
+        _ => false,
+    };
+
+    /// <summary>
+    /// GetCustomAttributes(inherit: true) of an override adds the inheritable attributes of the methods it
+    /// overrides: when none of them has one, the answer is the method's own list.
+    /// </summary>
+    private bool InheritsNoAttributes(IMethodSymbol method)
+    {
+        for (var m = method.OverriddenMethod; m is not null; m = m.OverriddenMethod)
+        {
+            var definition = m.OriginalDefinition;
+            var il = definition.MetadataToken != 0 ? Il.OwnerOf(definition) : null;
+            IEnumerable<AttributeInstance> attributes;
+            try { attributes = MemberAttributeInstances(m, il); }
+            catch (CompileError) { return false; }
+            if (attributes.Any(a => IsInheritedAttribute(a.Constructor.ContainingType))) return false;
+        }
+        return true;
+    }
+
+    /// <summary>[AttributeUsage(Inherited = ...)] of an attribute class (true when not stated, as in .NET).</summary>
+    private static bool IsInheritedAttribute(INamedTypeSymbol attribute)
+    {
+        for (var t = attribute; t is not null; t = t.BaseType)
+            if (t.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == "System.AttributeUsageAttribute") is { } usage)
+                return usage.NamedArguments.FirstOrDefault(n => n.Key == "Inherited").Value.Value as bool? ?? true;
+        return true;
+    }
+
+    /// <summary>[AttributeUsage(AllowMultiple = ...)] of an attribute class (false when not stated, as in .NET).</summary>
+    private static bool IsAllowMultipleAttribute(INamedTypeSymbol attribute)
+    {
+        for (var t = attribute; t is not null; t = t.BaseType)
+            if (t.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == "System.AttributeUsageAttribute") is { } usage)
+                return usage.NamedArguments.FirstOrDefault(n => n.Key == "AllowMultiple").Value.Value as bool? ?? false;
+        return false;
+    }
+
+    /// <summary>The method's MethodAttributes: from metadata for IL methods, as Roslyn emits them for source.</summary>
+    private uint MethodAttributesOf(IMethodSymbol method)
+    {
+        var definition = method.OriginalDefinition;
+        if (definition.MetadataToken != 0 && Il.OwnerOf(definition) is { } il)
+            return (uint)il.MethodDefinitionOf(definition).Attributes;
+        uint access = definition.DeclaredAccessibility switch
+        {
+            Accessibility.Private => 1, Accessibility.ProtectedAndInternal => 2, Accessibility.Internal => 3,
+            Accessibility.Protected => 4, Accessibility.ProtectedOrInternal => 5, Accessibility.Public => 6, _ => 1,
+        };
+        uint flags = access | 0x80; // C# emits hidebysig
+        if (definition.IsStatic) flags |= 0x10;
+        var implementsInterface = !definition.IsStatic && definition.MethodKind != MethodKind.Constructor
+            && (definition.ExplicitInterfaceImplementations.Length > 0 || ImplementsInterfaceMember(definition));
+        if (definition.IsVirtual || definition.IsAbstract || definition.IsOverride || implementsInterface)
+        {
+            flags |= 0x40;
+            if (!definition.IsOverride && !definition.IsStatic) flags |= 0x100; // newslot
+            if (definition.IsSealed || (implementsInterface && !definition.IsVirtual && !definition.IsAbstract && !definition.IsOverride)) flags |= 0x20; // final
+        }
+        if (definition.IsAbstract) flags |= 0x400;
+        if (definition.MethodKind is MethodKind.Constructor or MethodKind.StaticConstructor) flags |= 0x800 | 0x1000;
+        else if (definition.MethodKind is MethodKind.PropertyGet or MethodKind.PropertySet or MethodKind.EventAdd or MethodKind.EventRemove
+                 or MethodKind.UserDefinedOperator or MethodKind.Conversion) flags |= 0x800;
+        if (definition.GetDllImportData() is not null) flags |= 0x2000;
+        return flags;
+    }
+
+    private static bool ImplementsInterfaceMember(IMethodSymbol method)
+    {
+        foreach (var itf in method.ContainingType.AllInterfaces)
+            foreach (var member in itf.GetMembers().OfType<IMethodSymbol>())
+                if (SymbolEqualityComparer.Default.Equals(method.ContainingType.FindImplementationForInterfaceMember(member), method)) return true;
+        return false;
+    }
+
+    /// <summary>The parameter rows of an IL method by sequence number (0: the return value).</summary>
+    private static Dictionary<int, (IlAssembly Assembly, Parameter Row)> IlParameters(IlAssembly il, IMethodSymbol method)
+    {
+        var rows = new Dictionary<int, (IlAssembly, Parameter)>();
+        foreach (var handle in il.MethodDefinitionOf(method).GetParameters())
+        {
+            var row = il.Reader.GetParameter(handle);
+            rows[row.SequenceNumber] = (il, row);
+        }
+        return rows;
+    }
+
+    /// <summary>
+    /// Whether the return value has a parameter row: an IL method's table says; csc writes one for declared or synthesized attributes
+    /// ([IsReadOnly], [Dynamic]...). One only [Nullable] may call for is the list's own "unknown" bit.
+    /// </summary>
+    private static bool HasReturnRow(IMethodSymbol method, Dictionary<int, (IlAssembly Assembly, Parameter Row)>? ilParameters) =>
+        ilParameters is not null ? ilParameters.ContainsKey(0)
+            : !method.GetReturnTypeAttributes().IsEmpty || method.RefKind == RefKind.RefReadOnly || NeedsTypeAttribute(method.ReturnType);
+
+    /// <summary>modreq(InAttribute): ref readonly returns, and in parameters of virtual, interface and delegate methods.</summary>
+    private static bool HasModReqIn(ImmutableArray<CustomModifier> modifiers) => modifiers.Any(m => m is { IsOptional: false, Modifier.Name: "InAttribute" });
+
+    private static uint ParameterAttributesOf(IParameterSymbol p, (IlAssembly Assembly, Parameter Row)? row)
+    {
+        if (row is { } r) return (uint)r.Row.Attributes & 0xFFFF;
+        uint flags = 0;
+        if (p.RefKind == RefKind.Out) flags |= 0x2;                                // Out
+        if (p.RefKind is RefKind.In or RefKind.RefReadOnlyParameter) flags |= 0x1; // In
+        if (p.IsOptional) flags |= 0x10;                                           // Optional
+        if (p.HasExplicitDefaultValue && (p.Type.SpecialType is not (SpecialType.System_Decimal or SpecialType.System_DateTime)
+            || p.Type.SpecialType == SpecialType.System_DateTime && p.ExplicitDefaultValue is null)) flags |= 0x1000; // HasDefault (a decimal's is an attribute)
+        return flags;
+    }
+
+    // ======================================================================================
+    // Custom attributes
+    // ======================================================================================
+
+    private AttributeRecordList Attributes(IEnumerable<AttributeInstance> instances)
+    {
+        var list = new AttributeRecordList();
+        if (Compilation.GetTypeByMetadataName("System.Attribute") is { } attribute) ArrayMethodTable(attribute); // Attribute.GetCustomAttributes' Attribute[]
+        foreach (var instance in instances)
+        {
+            var type = instance.Constructor.ContainingType;
+            // GetCustomAttributes(typeof(A), ...) returns an A[]: the program needs that array type.
+            ArrayMethodTable(type);
+            var key = AttributeKey(instance);
+            if (!_attributeFactories.TryGetValue(key, out var factories))
+                _attributeFactories[key] = factories = (AttributeFactory(instance), AttributeData(instance));
+            list.Add(new AttributeRecordData(MetadataMethodTable(type), factories.Create, factories.Data));
+        }
+        return list;
+    }
+
+    // Identical applications (the compiler's [Nullable(1)] on hundreds of members) share their factories:
+    // each call still creates a new attribute object, as GetCustomAttributes does.
+    private readonly Dictionary<string, (LLVMValueRef Create, LLVMValueRef Data)> _attributeFactories = new(StringComparer.Ordinal);
+
+    private static string AttributeKey(AttributeInstance instance)
+    {
+        var key = new System.Text.StringBuilder(Mangler.Method(instance.Constructor));
+        foreach (var value in instance.Fixed) AppendAttributeValue(key.Append('|'), value);
+        foreach (var (name, isField, value) in instance.Named) AppendAttributeValue(key.Append('|').Append(isField ? 'F' : 'P').Append(name).Append('='), value);
+        return key.ToString();
+    }
+
+    private static void AppendAttributeValue(System.Text.StringBuilder key, AttributeValue value)
+    {
+        key.Append(value.Type.ToDisplayString()).Append('@').Append(value.Type.ContainingAssembly?.Name).Append(':');
+        switch (value.Value)
+        {
+            case null: key.Append('~'); break;
+            case ImmutableArray<AttributeValue> array:
+                key.Append('[').Append(array.Length).Append(']');
+                foreach (var element in array) AppendAttributeValue(key.Append(','), element);
+                break;
+            case ITypeSymbol type: key.Append('T').Append(type.ToDisplayString()).Append('@').Append(type.ContainingAssembly?.Name); break;
+            case string text: key.Append('"').Append(text.Length).Append(':').Append(text); break;
+            case IFormattable number: key.Append(value.Value.GetType().Name).Append(number.ToString(null, System.Globalization.CultureInfo.InvariantCulture)); break;
+            default: key.Append(value.Value.GetType().Name).Append(value.Value); break;
+        }
+    }
+
+    /// <summary>
+    /// The custom attributes of a member as reflection returns them. IL members: read from metadata (Roslyn's
+    /// symbols hide the compiler's own attributes, such as NullableAttribute, which .NET returns). Source
+    /// members: the declared attributes plus those csc synthesizes (ModuleCodeGen.SourceAttributes.cs).
+    /// </summary>
+    private AttributeSet MethodAttributeSet(IMethodSymbol method, IlAssembly? il)
+    {
+        var definition = method.OriginalDefinition;
+        if (il is null) return SourceMethodAttributes(definition);
+        var row = il.MethodDefinitionOf(definition);
+        // [PreserveSig] is a pseudo-custom attribute taken from the method's flags ([DllImport] is another in CoreCLR; NativeAOT keeps none).
+        var list = DecodeAttributes(il, row.GetCustomAttributes(), IlGenericContext.For(definition)).ToList();
+        var pseudo = (row.ImplAttributes & System.Reflection.MethodImplAttributes.PreserveSig) != 0 && PseudoAttribute(PreserveSigName) is { } preserve ? preserve : null;
+        if (pseudo is not null) list.Add(pseudo);
+        return new AttributeSet(list, pseudo is null ? 0 : 1, false);
+    }
+
+    private IEnumerable<AttributeInstance> MemberAttributeInstances(IMethodSymbol method, IlAssembly? il) => MethodAttributeSet(method, il).Instances;
+
+    /// <summary>The attributes of the return value: the sequence-0 parameter row of an IL method, csc's for source.</summary>
+    private AttributeSet ReturnAttributeSet(IMethodSymbol method, IlAssembly? il, Dictionary<int, (IlAssembly Assembly, Parameter Row)>? ilParameters)
+    {
+        if (il is null || ilParameters is null)
+        {
+            // Reference-assembly methods (the BCL): Roslyn hides the attributes the compiler decodes, so the list is not known.
+            if (!method.OriginalDefinition.Locations.Any(l => l.IsInSource)) return FrameworkParameterNullable(method.OriginalDefinition, 0) is { } returnNullable ? FrameworkNullableSet(returnNullable) : new AttributeSet([], 0, true);
+            return SourceReturnAttributes(method.OriginalDefinition);
+        }
+        if (!ilParameters.TryGetValue(0, out var row)) return new AttributeSet([], 0, false);
+        if ((row.Row.Attributes & System.Reflection.ParameterAttributes.HasFieldMarshal) != 0)
+            return new AttributeSet([], 0, true);
+        return new AttributeSet(DecodeAttributes(row.Assembly, row.Row.GetCustomAttributes(), IlGenericContext.For(method.OriginalDefinition)).ToList(), 0, false);
+    }
+
+    private AttributeSet ParameterAttributeSet(IParameterSymbol p, (IlAssembly Assembly, Parameter Row)? row)
+    {
+        if (row is not { } r) return SourceParameterAttributes(p);
+        var list = DecodeAttributes(r.Assembly, r.Row.GetCustomAttributes(), IlGenericContext.For(p.ContainingSymbol.OriginalDefinition)).ToList();
+        // Pseudo-custom attributes come last, as CoreCLR lists them: [In], [Out], [Optional].
+        var pseudo = 0;
+        var attributes = r.Row.Attributes;
+        if ((attributes & System.Reflection.ParameterAttributes.In) != 0 && PseudoAttribute("System.Runtime.InteropServices.InAttribute") is { } inAttribute) { list.Add(inAttribute); pseudo++; }
+        if ((attributes & System.Reflection.ParameterAttributes.Out) != 0 && PseudoAttribute("System.Runtime.InteropServices.OutAttribute") is { } outAttribute) { list.Add(outAttribute); pseudo++; }
+        if ((attributes & System.Reflection.ParameterAttributes.Optional) != 0 && PseudoAttribute("System.Runtime.InteropServices.OptionalAttribute") is { } optional) { list.Add(optional); pseudo++; }
+        // [MarshalAs] (a pseudo-custom attribute csharpc does not build): the parameter's attribute list is unknown, so reading it throws the
+        // "not supported" NotSupportedException at run time, as for a return value with [MarshalAs], while its method stays listed and
+        // describable (NativeRuntimeEventSource's QCall declarations, #455: the source's manifest lists its methods and reads only [Event]s).
+        if ((attributes & System.Reflection.ParameterAttributes.HasFieldMarshal) != 0)
+            return new AttributeSet(list, pseudo, true);
+        return new AttributeSet(list, pseudo, false);
+    }
+
+    /// <summary>
+    /// An assembly's attributes as a record array plus its count word (Assembly.GetCustomAttributesData). One an attribute of which
+    /// csharpc can't decode, or an <paramref name="unknown"/> list (csc synthesizes attributes of a source assembly that csharpc
+    /// doesn't reproduce), makes the list unknown: the query then throws NotSupportedException at run time instead of answering short.
+    /// </summary>
+    internal (LLVMValueRef Records, LLVMValueRef Count) AssemblyAttributeRecords(IEnumerable<AttributeData> declared, bool unknown)
+    {
+        var instances = new List<AttributeInstance>();
+        foreach (var data in declared)
+        {
+            if (FromAttributeData(data) is { } instance) instances.Add(instance);
+            else unknown = true;
+        }
+        var list = Attributes(new AttributeSet(instances, 0, unknown));
+        return (AttributeArray(list), AttributeCount(list));
+    }
+
+    /// <summary>The type has `required` members, declared or inherited: csc marks every constructor of it that does not say [SetsRequiredMembers].</summary>
+    private static bool HasRequiredMembers(INamedTypeSymbol type)
+    {
+        for (var t = type; t is not null; t = t.BaseType)
+            if (t.GetMembers().Any(m => m is IPropertySymbol { IsRequired: true } or IFieldSymbol { IsRequired: true })) return true;
+        return false;
+    }
+
+    private AttributeInstance? RequiredMemberInstance() => PseudoAttribute("System.Runtime.CompilerServices.RequiredMemberAttribute");
+
+    /// <summary>[Obsolete("Constructors of types with required members are not supported in this version of your compiler.", true)] and [CompilerFeatureRequired("RequiredMembers")].</summary>
+    private IEnumerable<AttributeInstance?> RequiredConstructorAttributes()
+    {
+        var stringType = Compilation.GetSpecialType(SpecialType.System_String);
+        var obsolete = Compilation.GetTypeByMetadataName("System.ObsoleteAttribute")?.InstanceConstructors.FirstOrDefault(c => c.Parameters.Length == 2 && c.Parameters[0].Type.SpecialType == SpecialType.System_String);
+        yield return obsolete is null ? null : new AttributeInstance(obsolete,
+            [new AttributeValue(stringType, "Constructors of types with required members are not supported in this version of your compiler."), new AttributeValue(Compilation.GetSpecialType(SpecialType.System_Boolean), true)], []);
+        var feature = Compilation.GetTypeByMetadataName("System.Runtime.CompilerServices.CompilerFeatureRequiredAttribute")?.InstanceConstructors.FirstOrDefault(c => c.Parameters.Length == 1);
+        yield return feature is null ? null : new AttributeInstance(feature, [new AttributeValue(stringType, "RequiredMembers")], []);
+    }
+
+    private AttributeInstance? PseudoAttribute(string name) =>
+        Compilation.GetTypeByMetadataName(name)?.InstanceConstructors.FirstOrDefault(c => c.Parameters.IsEmpty) is { } ctor
+            ? new AttributeInstance(ctor, [], []) : null;
+
+    private static AttributeInstance? FromAttributeData(AttributeData data)
+    {
+        if (data.AttributeConstructor is not { } ctor) return null;
+        AttributeValue Value(TypedConstant c, ITypeSymbol declared) => c.Kind == TypedConstantKind.Array
+            ? new AttributeValue(c.Type ?? declared, c.IsNull ? null : c.Values.Select(v => Value(v, ((IArrayTypeSymbol)(c.Type ?? declared)).ElementType)).ToImmutableArray())
+            : new AttributeValue(c.Type ?? declared, c.Value);
+        var fixedArgs = data.ConstructorArguments.Select((c, i) => Value(c, ctor.Parameters[Math.Min(i, ctor.Parameters.Length - 1)].Type)).ToImmutableArray();
+        var named = data.NamedArguments.Select(n =>
+        {
+            var member = data.AttributeClass!.GetMembers(n.Key).FirstOrDefault();
+            var type = member switch { IPropertySymbol prop => prop.Type, IFieldSymbol f => f.Type, _ => n.Value.Type! };
+            return (n.Key, member is IFieldSymbol, Value(n.Value, type));
+        }).ToImmutableArray();
+        return new AttributeInstance(ctor, fixedArgs, named);
+    }
+
+    /// <summary>Decodes metadata custom attribute rows (constructor + value blob) into AttributeInstances.</summary>
+    private IEnumerable<AttributeInstance> DecodeAttributes(IlAssembly il, CustomAttributeHandleCollection handles, IlGenericContext context)
+    {
+        var provider = new AttributeTypeProvider(this, il);
+        foreach (var handle in handles)
+        {
+            var row = il.Reader.GetCustomAttribute(handle);
+            if (il.ResolveMember(MetadataTokens.GetToken(row.Constructor), context) is not IMethodSymbol ctor) continue;
+            CustomAttributeValue<ITypeSymbol> value;
+            try { value = row.DecodeValue(provider); }
+            catch (Exception e) when (e is BadImageFormatException or InvalidOperationException or NotSupportedException)
+            {
+                throw CompileError.Unsupported($"custom attribute '{ctor.ContainingType}' in {il.Name}.dll: {e.Message}", ctor);
+            }
+            yield return new AttributeInstance(ctor,
+                [.. value.FixedArguments.Select(a => ToAttributeValue(a.Type, a.Value))],
+                [.. value.NamedArguments.Select(n => (n.Name!, n.Kind == CustomAttributeNamedArgumentKind.Field, ToAttributeValue(n.Type, n.Value)))]);
+        }
+    }
+
+    private static AttributeValue ToAttributeValue(ITypeSymbol type, object? value) => value switch
+    {
+        ImmutableArray<CustomAttributeTypedArgument<ITypeSymbol>> array =>
+            new AttributeValue(type, array.Select(e => ToAttributeValue(e.Type, e.Value)).ToImmutableArray()),
+        _ => new AttributeValue(type, value),
+    };
+
+    /// <summary>System.Reflection.Metadata's attribute blob decoding in Roslyn's type symbols.</summary>
+    private sealed class AttributeTypeProvider(ModuleCodeGen m, IlAssembly il) : ICustomAttributeTypeProvider<ITypeSymbol>
+    {
+        public ITypeSymbol GetPrimitiveType(PrimitiveTypeCode typeCode) => il.GetPrimitiveType(typeCode).Type;
+        public ITypeSymbol GetSystemType() => m.Compilation.GetTypeByMetadataName("System.Type")!;
+        public ITypeSymbol GetSZArrayType(ITypeSymbol elementType) => m.Compilation.CreateArrayTypeSymbol(elementType);
+        public ITypeSymbol GetTypeFromDefinition(MetadataReader reader, TypeDefinitionHandle handle, byte rawTypeKind) => il.GetTypeFromDefinition(reader, handle, rawTypeKind).Type;
+        public ITypeSymbol GetTypeFromReference(MetadataReader reader, TypeReferenceHandle handle, byte rawTypeKind) => il.GetTypeFromReference(reader, handle, rawTypeKind).Type;
+        public ITypeSymbol GetTypeFromSerializedName(string? name) => name is null ? null! // a null Type argument
+            : ResolveSerialized(name) ?? throw new NotSupportedException($"type '{name}' in a custom attribute");
+        public PrimitiveTypeCode GetUnderlyingEnumType(ITypeSymbol type) => ((INamedTypeSymbol)type).EnumUnderlyingType!.SpecialType switch
+        {
+            SpecialType.System_SByte => PrimitiveTypeCode.SByte, SpecialType.System_Byte => PrimitiveTypeCode.Byte,
+            SpecialType.System_Int16 => PrimitiveTypeCode.Int16, SpecialType.System_UInt16 => PrimitiveTypeCode.UInt16,
+            SpecialType.System_Int32 => PrimitiveTypeCode.Int32, SpecialType.System_UInt32 => PrimitiveTypeCode.UInt32,
+            SpecialType.System_Int64 => PrimitiveTypeCode.Int64, SpecialType.System_UInt64 => PrimitiveTypeCode.UInt64,
+            _ => throw new NotSupportedException($"enum '{type}' with underlying type {((INamedTypeSymbol)type).EnumUnderlyingType}"),
+        };
+        public bool IsSystemType(ITypeSymbol type) => type.ToDisplayString() == "System.Type";
+
+        // CLR type names: "Ns.Type, Assembly, ...", "Ns.Outer+Inner", "Ns.Generic`1[[System.String, System.Runtime, ...]]"
+        // (type arguments are bracketed assembly-qualified names, themselves possibly generic) and "T[]" / "T[,]".
+        private ITypeSymbol? ResolveSerialized(string name)
+        {
+            var position = 0;
+            return ParseSerialized(name, ref position, nested: false);
+        }
+
+        private ITypeSymbol? ParseSerialized(string s, ref int pos, bool nested, bool bare = false)
+        {
+            var start = pos;
+            while (pos < s.Length && s[pos] != '[' && s[pos] != ',' && s[pos] != ']') pos++;
+            var typeName = s[start..pos].Trim();
+            var pointers = typeName.Length - typeName.TrimEnd('*').Length; // "System.Int32*"
+            typeName = typeName[..^pointers];
+            List<ITypeSymbol> arguments = [];
+            List<int> ranks = [];
+            while (pos < s.Length && s[pos] == '[')
+            {
+                if (pos + 1 < s.Length && s[pos + 1] == '[')
+                {
+                    pos++; // the list's '['; each argument is "[type, assembly]"
+                    while (true)
+                    {
+                        if (pos >= s.Length || s[pos] != '[') return null;
+                        pos++;
+                        if (ParseSerialized(s, ref pos, nested: true) is not { } argument) return null;
+                        if (pos >= s.Length || s[pos] != ']') return null;
+                        pos++;
+                        arguments.Add(argument);
+                        if (pos < s.Length && s[pos] == ',') { pos++; continue; }
+                        break;
+                    }
+                    if (pos >= s.Length || s[pos] != ']') return null;
+                    pos++;
+                }
+                else if (pos + 1 < s.Length && (s[pos + 1] == ',' || s[pos + 1] == ']' || s[pos + 1] == '*'))
+                {
+                    var close = s.IndexOf(']', pos);
+                    if (close < 0) return null;
+                    ranks.Add(s[pos..close].Count(c => c == ',') + 1);
+                    pos = close + 1;
+                }
+                else
+                {
+                    // Type arguments of the attribute's own assembly or the core library, written without assembly names: "Gen`1[A,B`1[C]]".
+                    pos++;
+                    while (true)
+                    {
+                        if (ParseSerialized(s, ref pos, nested: true, bare: true) is not { } argument) return null;
+                        arguments.Add(argument);
+                        if (pos < s.Length && s[pos] == ',') { pos++; continue; }
+                        break;
+                    }
+                    if (pos >= s.Length || s[pos] != ']') return null;
+                    pos++;
+                }
+            }
+            // ", Assembly, Version=..., Culture=..., PublicKeyToken=...": not needed to find the type
+            if (!bare && pos < s.Length && s[pos] == ',')
+                while (pos < s.Length && (!nested || s[pos] != ']')) pos++;
+            if ((m.Compilation.GetTypeByMetadataName(typeName) ?? il.Compilation.GetTypeByMetadataName(typeName)) is not { } definition) return null;
+            ITypeSymbol type = definition;
+            if (arguments.Count > 0)
+            {
+                if (definition.Arity != arguments.Count) return null;
+                type = definition.Construct([.. arguments]);
+            }
+            for (; pointers > 0; pointers--) type = m.Compilation.CreatePointerTypeSymbol(type);
+            foreach (var rank in ranks) type = m.Compilation.CreateArrayTypeSymbol(type, rank);
+            return type;
+        }
+    }
+
+    // ======================================================================================
+    // Generated functions: invokers, attribute and default-value factories
+    // ======================================================================================
+
+    private SyntaxNode ReflectionSyntax => _reflectionSyntax ??=
+        Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.Create(Microsoft.CodeAnalysis.CSharp.SyntaxFactory.IdentifierName("Reflection"), path: "<reflection>").GetRoot();
+
+    private LLVMValueRef SyntheticFunction(string name, LLVMTypeRef type, Action<FunctionCodeGen, SyntaxNode> body)
+    {
+        var fn = Module.AddFunction(name, type);
+        Native.LLVMSetLinkage(fn, LLVMLinkage.Internal);
+        Llvm.AddFunctionAttribute(fn, "uwtable", 2);
+        try { body(new FunctionCodeGen(this, null, new LoweredFunction(fn, type)), ReflectionSyntax); }
+        catch
+        {
+            // This function, not an earlier one of the same name (several attribute instances share a
+            // constructor: LLVM suffixes the later names).
+            Native.LLVMDeleteFunction(fn);
+            throw;
+        }
+        return fn;
+    }
+
+    /// <summary>object Invoke(object target, object[] args): the corelib has checked the argument count and types.</summary>
+    /// <summary>
+    /// The method's invoker, or, when csharpc can't call it yet (a library method without an implementation,
+    /// an argument it can't unbox), one that throws NotSupportedException: invoking that member fails
+    /// explicitly at run time instead of the whole program failing to compile, as reading it keeps working.
+    /// </summary>
+    private LLVMValueRef ReflectionInvoker(IMethodSymbol method)
+    {
+        var name = Mangler.Method(method) + "$invoke";
+        var type = Llvm.FunctionType(Llvm.Ptr, Llvm.Ptr, Llvm.Ptr);
+        try { return SyntheticFunction(name, type, (g, syntax) => g.EmitReflectionInvoker(method, syntax)); }
+        catch (CompileError error)
+        {
+            if (Environment.GetEnvironmentVariable("CSHARPC_TRACE") == "1") Console.Error.WriteLine($"[csharpc] no reflection invoker for {method}: {error.Message}");
+            var message = $"Invoking '{method.ToDisplayString()}' through reflection is not supported by csharpc yet.";
+            return SyntheticFunction(name, type, (g, _) => g.EmitThrowingFactory(message));
+        }
+    }
+
+    /// <summary>
+    /// The attribute's factory, or, when csharpc can't construct the attribute class yet (a library attribute
+    /// without a corelib implementation), one that throws NotSupportedException: reading that member's
+    /// attributes fails explicitly at run time instead of the whole program failing to compile.
+    /// </summary>
+    private LLVMValueRef AttributeFactory(AttributeInstance instance)
+    {
+        var name = Mangler.Method(instance.Constructor) + "$attribute";
+        try { return SyntheticFunction(name, Llvm.FunctionType(Llvm.Ptr), (g, syntax) => g.EmitAttributeFactory(instance, syntax)); }
+        catch (CompileError)
+        {
+            var message = $"Creating the custom attribute '{instance.Constructor.ContainingType}' is not supported by csharpc yet.";
+            return SyntheticFunction(name, Llvm.FunctionType(Llvm.Ptr), (g, _) => g.EmitThrowingFactory(message));
+        }
+    }
+
+    private LLVMValueRef DefaultValueFactory(IParameterSymbol p) =>
+        SyntheticFunction(Mangler.Method((IMethodSymbol)p.ContainingSymbol) + "$default" + p.Ordinal, Llvm.FunctionType(Llvm.Ptr),
+            (g, syntax) => g.EmitDefaultValueFactory(p, syntax));
+
+    // ======================================================================================
+    // Delegate.Method
+    // ======================================================================================
+
+    /// <summary>A delegate over <paramref name="fn"/> was created: Delegate.Method can answer for it, if asked.</summary>
+    internal void NoteDelegateMethod(LLVMValueRef fn, IMethodSymbol method, bool sourceLambda) =>
+        _delegateCreations.TryAdd(fn.Handle, (fn, method, sourceLambda, Native.LLVMGetValueName(fn)));
+
+    /// <summary>The records of the delegate targets (once Delegate.Method is lowered).</summary>
+    private bool DescribeDelegateMethods()
+    {
+        if (_delegateMethodTable.IsNull) return false;
+        var any = false;
+        foreach (var (handle, (_, method, lambda, name)) in _delegateCreations.ToList())
+        {
+            if (!_delegateDescribed.Add(handle)) continue;
+            any = true;
+            try
+            {
+                var record = MethodRecord(method, invoker: false);
+                if (lambda)
+                    record = new MethodRecordData
+                    {
+                        Method = record.Method, Name = record.Name, Declaring = record.Declaring, ReturnType = record.ReturnType,
+                        Invoke = LlvmContext.Null(Llvm.Ptr), Parameters = record.Parameters, Attributes = [], ReturnAttributes = record.ReturnAttributes, MethodAttributes = record.MethodAttributes,
+                        Flags = 1, // CSRT_METHOD_SOURCE_LAMBDA
+                    };
+                _delegateMethods[handle] = (name, record);
+            }
+            catch (CompileError error) { Errors.Add(error); }
+        }
+        any |= DescribeVirtualDelegateMethods();
+        return any;
+    }
+
+    internal void NoteVirtualDelegateSlot(IMethodSymbol root, ClassLayout receiver)
+    {
+        if (!_virtualDelegateRoots.TryGetValue(root, out var receivers)) _virtualDelegateRoots[root] = receivers = [];
+        if (!receivers.Contains(receiver)) receivers.Add(receiver);
+    }
+
+    internal void NoteInterfaceDelegateSlot(INamedTypeSymbol itf, int index)
+    {
+        var definition = itf.OriginalDefinition;
+        if (!_interfaceDelegateSlots.TryGetValue(definition, out var slots)) _interfaceDelegateSlots[definition] = slots = [];
+        slots.Add((index, InterfaceDispatchKey(itf)));
+    }
+
+    private bool VirtualDelegateMatches(ClassLayout tableLayout, ClassLayout receiverLayout)
+    {
+        var target = receiverLayout.Type;
+        if (!IsCanonDependent(target))
+        {
+            for (var l = tableLayout; l is not null; l = l.Base)
+                if (SymbolEqualityComparer.Default.Equals(l.Type, target)) return true;
+            return false;
+        }
+        var targetDef = target.OriginalDefinition;
+        for (var l = tableLayout; l is not null; l = l.Base)
+            if (SymbolEqualityComparer.Default.Equals(l.Type.OriginalDefinition, targetDef)
+                && SharedGenericsInfo.CanonicalizeArguments(l.Type) is { } canonical
+                && SymbolEqualityComparer.Default.Equals(canonical, target))
+                return true;
+        return false;
+    }
+
+    private bool DescribeVirtualDelegateMethods()
+    {
+        if (_virtualDelegateMethodTable.IsNull || (_virtualDelegateRoots.Count == 0 && _interfaceDelegateSlots.Count == 0)) return false;
+        var any = false;
+        void Record(LLVMValueRef targetMt, LLVMValueRef fn, IMethodSymbol impl)
+        {
+            if (fn.IsNull) return;
+            var fnName = Native.LLVMGetValueName(fn);
+            var key = (targetMt.Handle, fnName);
+            if (!_virtualDelegateDescribed.Add(key)) return;
+            any = true;
+            try { _virtualDelegateMethods[key] = (targetMt, fnName, MethodRecord(impl, invoker: false)); }
+            catch (CompileError error) { Errors.Add(error); }
+        }
+        foreach (var table in _pendingMethodTables.ToList())
+        {
+            if (!IsConstructed(table.Layout) || IsCanonDependent(table.Layout.Type)) continue;
+            if (_virtualDelegateRoots.Count > 0)
+                foreach (var (root, slot) in table.Layout.SlotOf)
+                    if (table.RequestedSlots.Contains(slot)
+                        && _virtualDelegateRoots.TryGetValue(root, out var receivers)
+                        && receivers.Any(r => VirtualDelegateMatches(table.Layout, r)))
+                    {
+                        if (table.Layout.VTable[slot] is { IsAbstract: false } impl)
+                            Record(table.Global, SlotFunction(impl), impl);
+                        else if (table.Layout.VTable[slot] is null && slot < ClassLayout.ObjectSlotCount)
+                            Record(table.Global, RuntimeSlotFunction(slot switch
+                            {
+                                ClassLayout.ToStringSlot => "csrt_object_to_string_default",
+                                ClassLayout.EqualsSlot => "csrt_object_equals_default",
+                                _ => "csrt_object_get_hash_code_default",
+                            }), root);
+                    }
+            if (_interfaceDelegateSlots.Count > 0)
+                for (var j = 0; j < table.Interfaces.Count; j++)
+                {
+                    var (itf, members, _) = table.Interfaces[j];
+                    if (!_interfaceDelegateSlots.TryGetValue(itf.OriginalDefinition, out var slots)) continue;
+                    var dispatchKey = InterfaceDispatchKey(itf);
+                    foreach (var (slot, slotKey) in slots)
+                        if (slot < members.Count && table.RequestedInterfaceSlots.Contains((j, slot))
+                            && DispatchReaches((slot, slotKey), dispatchKey))
+                        {
+                            var (impl, fn) = ResolveInterfaceImplementation(table.Layout, members[slot]);
+                            if (impl is not null) Record(table.Global, fn, impl);
+                        }
+                }
+        }
+        if (_interfaceDelegateSlots.Count > 0)
+            foreach (var (structType, sl) in _structs.ToList())
+            {
+                if (sl.MethodTable.IsNull || IsCanonDependent(structType)) continue;
+                foreach (var itf in structType.AllInterfaces)
+                {
+                    if (!_interfaceDelegateSlots.TryGetValue(itf.OriginalDefinition, out var slots)) continue;
+                    var dispatchKey = InterfaceDispatchKey(itf);
+                    var members = InterfaceSlots(itf);
+                    foreach (var (slot, slotKey) in slots)
+                        if (slot < members.Count && DispatchReaches((slot, slotKey), dispatchKey)
+                            && structType.FindImplementationForInterfaceMember(members[slot]) is IMethodSymbol impl
+                            && !impl.IsAbstract
+                            && (IsUserMethod(impl) || (IsPointerLibraryStruct(structType) && !SymbolEqualityComparer.Default.Equals(CoreLib.Map(impl), impl))))
+                            Record(sl.MethodTable, UnboxingThunk(impl, slot: true), impl);
+                }
+            }
+        return any;
+    }
+
+    // ======================================================================================
+    // The tables
+    // ======================================================================================
+
+    // PS3 static metadata addresses are unsigned 32-bit EAs. ADDR32 relocations
+    // retain symbol identity (including compact function descriptors) and reject overflow at link time.
+    private LLVMTypeRef ReflectionPointerType => Types.Target.CompactReflectionRecords ? Llvm.I32 : Llvm.Ptr;
+    private LLVMValueRef ReflectionPointer(LLVMValueRef value) => Types.Target.CompactReflectionRecords ? Native.LLVMConstPtrToInt(value, Llvm.I32) : value;
+    private LLVMValueRef ReflectionRecord(params LLVMValueRef[] fields) => Llvm.ConstStruct(Types.Target.CompactReflectionRecords
+        ? fields.Select(v => Native.LLVMTypeOf(v) == Llvm.Ptr ? ReflectionPointer(v) : v).ToArray() : fields);
+
+    private LLVMTypeRef AttributeRecordType => Llvm.Struct(ReflectionPointerType, ReflectionPointerType, ReflectionPointerType);
+    private LLVMTypeRef ParameterRecordType => Llvm.Struct(ReflectionPointerType, ReflectionPointerType, ReflectionPointerType, ReflectionPointerType, Llvm.I32, Llvm.I32);
+    private LLVMTypeRef MethodRecordType => Llvm.Struct(ReflectionPointerType, ReflectionPointerType, ReflectionPointerType, ReflectionPointerType, ReflectionPointerType, ReflectionPointerType, Llvm.I32, Llvm.I32, Llvm.I32, Llvm.I32, ReflectionPointerType, ReflectionPointerType, ReflectionPointerType, ReflectionPointerType, Llvm.I32, Llvm.I32);
+    private LLVMTypeRef DelegateSignatureType => Llvm.Struct(Llvm.Ptr, Llvm.Ptr, Llvm.Ptr, Llvm.I32, Llvm.I32);
+    private LLVMTypeRef ReflectionInfoType => Llvm.Struct(Llvm.Ptr, Llvm.Ptr, Llvm.Ptr, Llvm.Ptr, Llvm.I32, Llvm.I32, Llvm.I32, Llvm.I32, Llvm.I32, Llvm.I32, Llvm.Ptr, Llvm.Ptr, Llvm.I32, Llvm.Ptr, Llvm.I32, Llvm.I32);
+    private LLVMTypeRef EventRecordType => Llvm.Struct(ReflectionPointerType, ReflectionPointerType, ReflectionPointerType, ReflectionPointerType, ReflectionPointerType, ReflectionPointerType, ReflectionPointerType, Llvm.I32, Llvm.I32, Llvm.I32, Llvm.I32);
+    private LLVMTypeRef FieldRecordType => Llvm.Struct(ReflectionPointerType, ReflectionPointerType, ReflectionPointerType, ReflectionPointerType, ReflectionPointerType, ReflectionPointerType, Llvm.I32, Llvm.I32);
+    private LLVMTypeRef PropertyRecordType => Llvm.Struct(ReflectionPointerType, ReflectionPointerType, ReflectionPointerType, ReflectionPointerType, ReflectionPointerType, Llvm.I32, Llvm.I32);
+
+    private LLVMValueRef PropertyRecordConstant(PropertyRecordData p)
+    {
+        return ReflectionRecord(p.Name, Checked(p.Type, "property type"), MethodRecordReference(p.Getter), MethodRecordReference(p.Setter), AttributeArray(p.Attributes),
+            AttributeCount(p.Attributes), Llvm.ConstUInt(Llvm.I32, p.Flags));
+    }
+
+    private LLVMValueRef EventRecordConstant(EventRecordData e)
+    {
+        return ReflectionRecord(e.Name, Checked(e.Declaring, "event declaring type"), Checked(e.Type, "event handler type"),
+            MethodRecordReference(e.Add), MethodRecordReference(e.Remove), MethodRecordReference(e.Raise),
+            AttributeArray(e.Attributes), AttributeCount(e.Attributes), Llvm.ConstUInt(Llvm.I32, e.Flags), Llvm.ConstUInt(Llvm.I32, e.EventAttributes), Llvm.ConstInt(Llvm.I32, 0));
+    }
+
+    private readonly Dictionary<LLVMValueRef, LLVMValueRef> _sharedReflectionConstants = [];
+
+    // LLVM uniques the initializer, including its type and operands. Parameter and attribute
+    // lists have no address identity; method records include their distinct MemberIdentity.
+    private LLVMValueRef SharedReflectionConstant(string name, LLVMValueRef initializer)
+    {
+        if (_sharedReflectionConstants.TryGetValue(initializer, out var existing)) return existing;
+        return _sharedReflectionConstants[initializer] = Module.AddGlobal(name, Native.LLVMTypeOf(initializer), initializer,
+            constant: true, linkage: LLVMLinkage.Private);
+    }
+
+    private LLVMValueRef MethodRecordReference(MethodRecordData? method) => method is null ? LlvmContext.Null(Llvm.Ptr)
+        : SharedReflectionConstant("csharpc.reflection.method", MethodRecordConstant(method));
+
+    private LLVMValueRef ConstTable(string name, LLVMTypeRef entryType, IReadOnlyList<LLVMValueRef> entries, bool share = false)
+    {
+        if (entries.Count == 0) return LlvmContext.Null(Llvm.Ptr);
+        var init = LlvmContext.ConstArray(entryType, [.. entries]);
+        if (share) return SharedReflectionConstant(name, init);
+        return Module.AddGlobal(name, Native.LLVMTypeOf(init), init, constant: true, linkage: LLVMLinkage.Private);
+    }
+
+    private LLVMValueRef AttributeArray(List<AttributeRecordData> attributes) =>
+        ConstTable("csharpc.reflection.attributes", AttributeRecordType, attributes.Select(a => ReflectionRecord(Checked(a.Type, "attribute type"), Checked(a.Create, "attribute factory"),
+            _attributeDataUsed ? Checked(a.Data, "attribute data") : LlvmContext.Null(Llvm.Ptr))).ToList(), share: true);
+
+    private static LLVMValueRef Checked(LLVMValueRef value, string what) =>
+        value.IsNull ? throw new InvalidOperationException("reflection metadata: missing " + what) : value;
+
+    private LLVMValueRef MethodRecordConstant(MethodRecordData m)
+    {
+        foreach (var (value, what) in new[] { (m.Name, "name"), (m.Declaring, "declaring type"), (m.ReturnType, "return type"), (m.Invoke, "invoker") })
+            if (value.IsNull) throw new InvalidOperationException($"reflection record of '{m.Method}' has no {what}");
+        foreach (var p in m.Parameters)
+            if (p.Name.IsNull || p.Type.IsNull || p.DefaultValue.IsNull) throw new InvalidOperationException($"reflection record of '{m.Method}' has an incomplete parameter");
+        var parameters = ConstTable("csharpc.reflection.parameters", ParameterRecordType, m.Parameters.Select(p => ReflectionRecord(
+            p.Name, p.Type, p.DefaultValue, AttributeArray(p.Attributes), AttributeCount(p.Attributes), Llvm.ConstUInt(Llvm.I32, p.Flags))).ToList(), share: true);
+        return ReflectionRecord(m.Name, m.Declaring, m.ReturnType, m.Invoke, parameters, AttributeArray(m.Attributes),
+            Llvm.ConstInt(Llvm.I32, m.Parameters.Count), AttributeCount(m.Attributes),
+            Llvm.ConstUInt(Llvm.I32, m.MethodAttributes), Llvm.ConstUInt(Llvm.I32, m.Flags), m.Function.IsNull ? LlvmContext.Null(Llvm.Ptr) : m.Function,
+            MemberIdentity(m.Method), m.OpenFunction.IsNull ? LlvmContext.Null(Llvm.Ptr) : m.OpenFunction,
+            AttributeArray(m.ReturnAttributes), AttributeCount(m.ReturnAttributes), Llvm.ConstUInt(Llvm.I32, (uint)m.Method.OriginalDefinition.MethodImplementationFlags));
+    }
+
+    private readonly Dictionary<ISymbol, LLVMValueRef> _memberIdentities = new(SymbolEqualityComparer.Default);
+
+    /// <summary>
+    /// A unique address per member (a writable byte, so LLVM never merges two): the corelib keeps one
+    /// MemberInfo per identity, so the records of one method in different tables compare equal.
+    /// </summary>
+    internal LLVMValueRef MemberIdentity(ISymbol member)
+    {
+        if (_memberIdentities.TryGetValue(member, out var identity)) return identity;
+        identity = Module.AddGlobal("csharpc.reflection.id", Llvm.I8, Llvm.ConstInt(Llvm.I8, 0), constant: false, linkage: LLVMLinkage.Private);
+        return _memberIdentities[member] = identity;
+    }
+
+    private LLVMValueRef _assemblyReferencesTable;
+
+    /// <summary>A pointer to the C string "assembly:reference,reference;..." of the framework assemblies the program has types of (what an attribute class's assembly must be among for a type to carry it).</summary>
+    internal LLVMValueRef AssemblyReferencesTable()
+    {
+        if (_assemblyReferencesTable.IsNull)
+            _assemblyReferencesTable = Module.AddGlobal("csharpc.assemblyrefs", Llvm.Ptr, constant: true, linkage: LLVMLinkage.Private);
+        return _assemblyReferencesTable;
+    }
+
+    private void FinishAssemblyReferences()
+    {
+        if (_assemblyReferencesTable.IsNull) return;
+        var names = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var (_, described) in _typeMts)
+            if (described is ITypeSymbol { ContainingAssembly: { } assembly } type && !SymbolEqualityComparer.Default.Equals(assembly, Compilation.Assembly))
+            {
+                // The name Type.Assembly reports (the implementation assembly: System.Private.Uri, not the reference assembly System.Runtime).
+                var full = AssemblyOf(type);
+                names.Add(full is null ? assembly.Name : full.Split(',')[0]);
+            }
+        var text = new System.Text.StringBuilder();
+        var directory = Frontend.SharedFramework.Directory;
+        foreach (var name in names)
+        {
+            if (directory is null || name.Contains('/') || name.Contains((char)92)) continue;
+            var path = Path.Combine(directory, name + ".dll");
+            if (!File.Exists(path)) continue;
+            try
+            {
+                using var stream = File.OpenRead(path);
+                using var pe = new System.Reflection.PortableExecutable.PEReader(stream);
+                var reader = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(pe);
+                var references = reader.AssemblyReferences.Select(h => reader.GetString(reader.GetAssemblyReference(h).Name));
+                text.Append(name).Append(':').Append(string.Join(',', references)).Append(';');
+            }
+            catch (Exception e) when (e is IOException or BadImageFormatException or InvalidOperationException) { }
+        }
+        Native.LLVMSetInitializer(_assemblyReferencesTable, CString(text.ToString()));
+    }
+
+    private string? DefaultMemberNameOf(INamedTypeSymbol type)
+    {
+        for (INamedTypeSymbol? cur = type; cur is not null && cur.SpecialType != SpecialType.System_Object; cur = cur.BaseType)
+        {
+            var def = cur.OriginalDefinition;
+            var real = RealType(def) as INamedTypeSymbol ?? def;
+            if (TryDeclaredDefaultMemberName(real, out var name)
+                || (!SymbolEqualityComparer.Default.Equals(real, def) && TryDeclaredDefaultMemberName(def, out name)))
+                return name;
+            if (cur.TypeKind == TypeKind.Interface) break;
+        }
+        return null;
+    }
+
+    private bool TryDeclaredDefaultMemberName(INamedTypeSymbol def, out string? name)
+    {
+        foreach (var attr in def.GetAttributes())
+            if (attr.AttributeClass is { Name: "DefaultMemberAttribute" } c
+                && c.ContainingNamespace?.ToDisplayString() == "System.Reflection")
+            {
+                name = attr.ConstructorArguments.Length == 1 ? attr.ConstructorArguments[0].Value as string : null;
+                return true;
+            }
+        if (def.MetadataToken != 0 && Il.OwnerOf(def) is { } il
+            && TryReadDefaultMemberAttribute(il.Reader, il.TypeDefinitionOf(def), out name))
+            return true;
+        if (IsFrameworkReferenceType(def) && FrameworkTypeDefinition(def) is var (fwAsm, fwHandle)
+            && TryReadDefaultMemberAttribute(fwAsm.Reader, fwAsm.Reader.GetTypeDefinition(fwHandle), out name))
+            return true;
+        if (def.Locations.Any(l => l.IsInSource) || IsFrameworkReferenceType(def))
+        {
+            foreach (var m in def.GetMembers())
+                if (m is IPropertySymbol { IsIndexer: true, ExplicitInterfaceImplementations.IsEmpty: true } indexer)
+                {
+                    name = indexer.MetadataName;
+                    return true;
+                }
+        }
+        name = null;
+        return false;
+    }
+
+    private static bool TryReadDefaultMemberAttribute(MetadataReader reader, TypeDefinition typeDef, out string? name)
+    {
+        foreach (var handle in typeDef.GetCustomAttributes())
+        {
+            var attr = reader.GetCustomAttribute(handle);
+            string attrName, attrNs;
+            if (attr.Constructor.Kind == HandleKind.MemberReference)
+            {
+                var parent = reader.GetMemberReference((MemberReferenceHandle)attr.Constructor).Parent;
+                if (parent.Kind == HandleKind.TypeReference)
+                {
+                    var tr = reader.GetTypeReference((TypeReferenceHandle)parent);
+                    (attrName, attrNs) = (reader.GetString(tr.Name), reader.GetString(tr.Namespace));
+                }
+                else if (parent.Kind == HandleKind.TypeDefinition)
+                {
+                    var td = reader.GetTypeDefinition((TypeDefinitionHandle)parent);
+                    (attrName, attrNs) = (reader.GetString(td.Name), reader.GetString(td.Namespace));
+                }
+                else continue;
+            }
+            else if (attr.Constructor.Kind == HandleKind.MethodDefinition)
+            {
+                var decl = reader.GetMethodDefinition((MethodDefinitionHandle)attr.Constructor).GetDeclaringType();
+                if (decl.IsNil) continue;
+                var td = reader.GetTypeDefinition(decl);
+                (attrName, attrNs) = (reader.GetString(td.Name), reader.GetString(td.Namespace));
+            }
+            else continue;
+            if (attrName != "DefaultMemberAttribute" || attrNs != "System.Reflection") continue;
+            var blob = reader.GetBlobReader(attr.Value);
+            if (blob.RemainingBytes >= 3 && blob.ReadUInt16() == 0x0001)
+            {
+                name = blob.ReadSerializedString();
+                return true;
+            }
+        }
+        name = null;
+        return false;
+    }
+
+    private void FinishReflectionMetadata()
+    {
+        FinishLazyInvokers();
+        FinishMemberRecords();
+        FinishAssemblyReferences();
+        LLVMValueRef Header(LLVMValueRef array, int count) => Llvm.ConstStruct(Llvm.ConstInt(Llvm.I64, count), array);
+        if (!_reflectionTable.IsNull)
+        {
+            var entries = new List<LLVMValueRef>();
+            foreach (var e in _reflectionOrder)
+            {
+                var ctors = ConstTable("csharpc.reflection.ctors", ReflectionPointerType, e.Constructors.Select(m => ReflectionPointer(MethodRecordReference(m))).ToList(), share: true);
+                var methods = ConstTable("csharpc.reflection.methods", ReflectionPointerType, e.Methods.Select(m => ReflectionPointer(MethodRecordReference(m))).ToList(), share: true);
+                var properties = ConstTable("csharpc.reflection.properties", PropertyRecordType, e.Properties.Select(PropertyRecordConstant).ToList());
+                var fields = ConstTable("csharpc.reflection.fields", FieldRecordType, e.Fields.Select(FieldRecordConstant).ToList());
+                var events = ConstTable("csharpc.reflection.events", EventRecordType, e.Events.Select(EventRecordConstant).ToList());
+                var info = LlvmContext.ConstNamedStruct(ReflectionInfoType, ctors, methods, AttributeArray(e.Attributes), properties,
+                    Llvm.ConstInt(Llvm.I32, e.Constructors.Count), Llvm.ConstInt(Llvm.I32, e.Methods.Count), AttributeCount(e.Attributes),
+                    Llvm.ConstUInt(Llvm.I32, e.Described), Llvm.ConstInt(Llvm.I32, e.Properties.Count), Llvm.ConstInt(Llvm.I32, e.Fields.Count), fields,
+                    events, Llvm.ConstInt(Llvm.I32, e.Events.Count),
+                    AttributeArray(e.InheritedAttributes ?? []), Llvm.ConstInt(Llvm.I32, e.InheritedAttributes?.Count ?? 0), Llvm.ConstInt(Llvm.I32, e.InheritedAttributes is null ? 0 : 1));
+                // The index retains every exact type; the immutable member-list payload has no identity.
+                entries.Add(Llvm.ConstStruct(Checked(e.Mt, "method table of " + e.Type), SharedReflectionConstant("csharpc.reflection.info", info)));
+            }
+            Native.LLVMSetInitializer(_reflectionTable, Header(ConstTable("csharpc.reflection.entries", Llvm.Struct(Llvm.Ptr, Llvm.Ptr), entries), entries.Count));
+        }
+        if (!_delegateSignatureTable.IsNull)
+        {
+            var entries = _delegateSignatures.Select(s => Llvm.ConstStruct(s.Mt, s.Return,
+                ConstTable("csharpc.delegatesignature.parameters", Llvm.Ptr, s.Parameters, share: true), Llvm.ConstInt(Llvm.I32, s.Parameters.Count), Llvm.ConstInt(Llvm.I32, 0))).ToList();
+            Native.LLVMSetInitializer(_delegateSignatureTable, Header(ConstTable("csharpc.delegatesignatures.entries", DelegateSignatureType, entries), entries.Count));
+        }
+        if (!_delegateMethodTable.IsNull)
+        {
+            var entries = new List<LLVMValueRef>();
+            foreach (var (fn, record) in _delegateMethods.Values)
+                entries.Add(Llvm.ConstStruct(Checked(Module.GetFunction(fn), "delegate function of " + record.Method), MethodRecordReference(record)));
+            Native.LLVMSetInitializer(_delegateMethodTable, Header(ConstTable("csharpc.delegatemethods.entries", Llvm.Struct(Llvm.Ptr, Llvm.Ptr), entries), entries.Count));
+        }
+        if (!_virtualDelegateMethodTable.IsNull)
+        {
+            var entries = new List<LLVMValueRef>();
+            foreach (var (targetMt, fn, record) in _virtualDelegateMethods.Values)
+                entries.Add(Llvm.ConstStruct(targetMt, Checked(Module.GetFunction(fn), "virtual delegate function of " + record.Method), MethodRecordReference(record)));
+            Native.LLVMSetInitializer(_virtualDelegateMethodTable, Header(ConstTable("csharpc.virtualdelegatemethods.entries", Llvm.Struct(Llvm.Ptr, Llvm.Ptr, Llvm.Ptr), entries), entries.Count));
+        }
+        if (!_defaultMemberTable.IsNull)
+        {
+            var entries = new List<LLVMValueRef>();
+            var seen = new HashSet<nint>();
+            foreach (var (mt, type) in _typeMts)
+                if (type is INamedTypeSymbol named && seen.Add(mt.Handle) && DefaultMemberNameOf(named) is { } name)
+                    entries.Add(Llvm.ConstStruct(Checked(mt, "default member type " + named), CString(name)));
+            Native.LLVMSetInitializer(_defaultMemberTable, Header(ConstTable("csharpc.defaultmembers.entries", Llvm.Struct(Llvm.Ptr, Llvm.Ptr), entries), entries.Count));
+        }
+    }
+}

@@ -1,0 +1,12 @@
+// Cuphead/Sprites/MultiplyBlend: the texel times the colour, faded to white by its alpha; the pass multiplies
+// the target by it (Blend Zero SrcColor, alpha too).
+void main(
+    float4 v_color : COLOR0,
+    float2 v_uv : TEXCOORD0,
+    float4 v_blend : TEXCOORD1,
+    uniform sampler2D tex : TEXUNIT0,
+    out float4 o_color : COLOR)
+{
+    float4 c = tex2D(tex, v_uv) * v_color * v_blend;
+    o_color = float4(1.0 + c.a * (c.rgb - 1.0), c.a);
+}

@@ -1,0 +1,19 @@
+// Hidden/Cuphead/ChromaticAberrationFilmGrain: red, green and blue each from its own offset, then the film
+// overlay (grain, dust, vignette) multiplying and lighting: rgb * (colour + 1 - alpha). The overlay's uvs go
+// through _UV_Transform and repeat. Drawn replacing the target.
+void main(
+    float2 v_uv : TEXCOORD0,
+    float4 p0 : TEXCOORD2,   // red offset, green offset (uv)
+    float4 p1 : TEXCOORD3,   // blue offset, _UV_Transform.xy
+    float4 p2 : TEXCOORD4,   // _UV_Transform.zw
+    uniform sampler2D tex : TEXUNIT0,
+    uniform sampler2D overlay : TEXUNIT1,
+    out float4 o_color : COLOR)
+{
+    float r = tex2D(tex, v_uv - p0.xy).r;
+    float g = tex2D(tex, v_uv - p0.zw).g;
+    float b = tex2D(tex, v_uv - p1.xy).b;
+    float2 ouv = float2(dot(v_uv, p1.zw), dot(v_uv, p2.xy));
+    float4 o = tex2D(overlay, frac(ouv));
+    o_color = float4(o.rgb * (float3(r, g, b) + 1.0 - o.a), 1.0);
+}

@@ -1,0 +1,1225 @@
+using Csharpc.Frontend;
+using Csharpc.Llvm;
+using Microsoft.CodeAnalysis;
+
+namespace Csharpc.CodeGen;
+
+/// <summary>
+/// An assembly whose sources are part of the program (the root project and its project references). InitOrder: where its module
+/// initializers run (ModuleCodeGen.ModuleInitializers.cs): a project's references before it, the root last.
+/// </summary>
+public sealed record ProgramAssembly(string Name, string? Version, IReadOnlySet<string> Files, bool IsRoot, int InitOrder = 0)
+{
+    public static IReadOnlyList<ProgramAssembly> From(FrontendSettings settings, string assemblyName)
+    {
+        if (settings.Projects.Count == 0) return [new ProgramAssembly(assemblyName, settings.AssemblyVersion, new HashSet<string>(), IsRoot: true)];
+        var byPath = settings.Projects.ToDictionary(p => Path.GetFullPath(p.ProjectPath), StringComparer.Ordinal);
+        var ordered = ModuleCodeGen.InitializationOrder(settings.Projects.Where(p => p.IsRoot).Concat(settings.Projects),
+            p => p.References.Select(r => byPath.GetValueOrDefault(Path.GetFullPath(r))).OfType<ProjectUnit>());
+        var order = ordered.Select((p, i) => (p, i)).ToDictionary(x => Path.GetFullPath(x.p.ProjectPath), x => x.i, StringComparer.Ordinal);
+        return [.. settings.Projects.Select(p => new ProgramAssembly(p.AssemblyName, p.AssemblyVersion,
+            p.Files.Select(Path.GetFullPath).Concat(RoslynFrontend.GeneratedFilesOf(p.ProjectPath)).ToHashSet(StringComparer.Ordinal), p.IsRoot,
+            order[Path.GetFullPath(p.ProjectPath)]))];
+    }
+}
+
+/// <summary>
+/// System.Type metadata generated at compile time (closed world, ADR 0006): a csrt_TypeInfo per
+/// method table the program has (csrt.h), emitted only when the program uses a Type member that
+/// needs it (IsGenericType, BaseType, IsAssignableFrom, Assembly, ...), plus the much smaller
+/// FullName table for Type.FullName. Runtime functions take the table as an argument, so programs
+/// that don't ask carry neither. See docs/12-corelib.md, "Type metadata".
+/// </summary>
+public sealed partial class ModuleCodeGen
+{
+    /// <summary>The program's own assemblies, for Type.Assembly (Driver: ProgramAssembly.From).</summary>
+    public IReadOnlyList<ProgramAssembly> ProgramAssemblies { get; init; } = [];
+
+    /// <summary>A generic parameter of a type definition, as reflection sees it (owned by the innermost type).</summary>
+    private sealed record GenericParameter(INamedTypeSymbol Owner, ITypeParameterSymbol Parameter, int Position);
+
+    // Every method table and what it describes (an ITypeSymbol or a GenericParameter), in creation order.
+    private readonly List<(LLVMValueRef Mt, object Type)> _typeMts = [];
+    private readonly HashSet<nint> _typeMtSeen = [];
+    private LLVMValueRef _typeInfoTable, _typeNameTable;
+    private readonly List<TypeInfoRecord> _typeInfoRecords = [];
+    private int _typeInfoDone;
+    /// <summary>Array.CreateInstance appears: keep T[] for types with reflection member metadata.</summary>
+    private bool _arrayCreateInstanceUsed;
+
+    /// <summary>Called when lowering Array.CreateInstance so reflection-kept types also get T[].</summary>
+    internal void NoteArrayCreateInstance() => _arrayCreateInstanceUsed = true;
+
+    /// <summary>Type.GetInterfaces() appears: every described type lists all its interfaces, not only
+    /// the ones the program converts to (those are all casts and type tests need).</summary>
+    private bool _getInterfacesUsed;
+    internal void NoteGetInterfaces() => _getInterfacesUsed = true;
+
+    /// <summary>A csrt_TypeInfo under construction: everything but the interface list, chosen at the end.</summary>
+    private sealed class TypeInfoRecord
+    {
+        public required LLVMValueRef[] Fields;                  // mt, base, element, definition, declaring (csrt_TypeInfo order)
+        public IReadOnlyList<LLVMValueRef> Arguments = [];
+        public required LLVMValueRef Namespace, Assembly;
+        public required ulong Flags;
+        public required int Rank, Variance;
+        public List<object> Interfaces = [];                     // candidates: every interface the type implements (symbols, HiddenInterfaces)
+    }
+
+    internal void RegisterTypeMethodTable(LLVMValueRef mt, object type)
+    {
+        if (!_canonMethodTable.IsNull && mt.Handle == _canonMethodTable.Handle) return; // a canonical form is not a type
+        if (_typeMtSeen.Add(mt.Handle)) { _typeMts.Add((mt, type)); _typeOfMt[mt.Handle] = type; }
+    }
+
+    private readonly Dictionary<nint, object> _typeOfMt = [];
+
+    /// <summary>
+    /// The flags the table would record for this method table's type (the same <see cref="TypeFlags"/>), or null when
+    /// the method table describes no known closed type. Lets `typeof(T).IsEnum` in generic code fold to a constant
+    /// after monomorphization instead of pulling the whole table into the program (#466).
+    /// </summary>
+    internal ulong? KnownTypeFlags(LLVMValueRef mt) =>
+        _typeOfMt.TryGetValue(mt.Handle, out var described) && described is ITypeSymbol type && !TypeSubstitution.IsOpen(type)
+            ? TypeFlags(RealType(type)) : null;
+
+    /// <summary>
+    /// Compile-time Type flag answer for a canonical-dependent type in shared generic code: a marker stands only for
+    /// closed plain reference types (never value types, enums, primitives, pointers, by-ref-like, open generics, or MD arrays),
+    /// and a constructed generic/array over markers fixes every flag except argument-dependent visibility/serializability.
+    /// </summary>
+    internal bool? KnownCanonicalTypeFlag(ITypeSymbol type, ulong mask)
+    {
+        if (!IsCanonDependent(type) || TypeSubstitution.IsOpen(type)) return null;
+        if (SharedGenericsInfo.IsMarker(type))
+        {
+            const ulong markerAlwaysFalse = TI.ValueType | TI.Enum | TI.Primitive | TI.Pointer | TI.ByRefLike
+                | TI.Nullable | TI.GenericParameter | TI.GenericDefinition | TI.ContainsGenericParameters
+                | TI.VariableBoundArray;
+            return (mask & markerAlwaysFalse) == mask ? false : null;
+        }
+        const ulong argDependent = TI.Visible | TI.Serializable | TI.MetadataSerializable;
+        if ((mask & argDependent) != 0) return null;
+        return (TypeFlags(RealType(type)) & mask) != 0;
+    }
+
+    /// <summary>csrt_TypeInfoTable.</summary>
+    private LLVMTypeRef TypeInfoTableType => Llvm.Struct(Llvm.I32, Llvm.I32, Llvm.I32, Llvm.I32, Llvm.Ptr, Llvm.Ptr, Llvm.Ptr, Llvm.Ptr, Llvm.Ptr);
+    /// <summary>csrt_TypeNameTable.</summary>
+    private LLVMTypeRef TypeNameTableType => Llvm.Struct(Llvm.I32, Llvm.I32, Llvm.Ptr, Llvm.Ptr, Llvm.Ptr, Llvm.Ptr);
+    private LLVMTypeRef TypeTableHeader => Llvm.Struct(Llvm.I64, Llvm.Ptr);
+
+    /// <summary>The program's csrt_TypeInfoTable (filled in once codegen is done).</summary>
+    internal LLVMValueRef TypeInfoTable()
+    {
+        if (_typeInfoTable.IsNull)
+            _typeInfoTable = Module.AddGlobal("csharpc.typeinfo", TypeInfoTableType, constant: true, linkage: LLVMLinkage.Private);
+        return _typeInfoTable;
+    }
+
+    /// <summary>The program's csrt_TypeNameTable (Type.FullName, AssemblyQualifiedName).</summary>
+    internal LLVMValueRef TypeNameTable()
+    {
+        if (_typeNameTable.IsNull)
+            _typeNameTable = Module.AddGlobal("csharpc.typenames", TypeNameTableType, constant: true, linkage: LLVMLinkage.Private);
+        return _typeNameTable;
+    }
+
+    /// <summary>
+    /// Describes the method tables created since the last call. Describing a type can create method
+    /// tables (a base class never instantiated, a generic argument) and queue their vtable methods,
+    /// so Generate() alternates this with draining the worklists until neither has work left.
+    /// </summary>
+    /// <summary>
+    /// Array.CreateInstance looks up T[] in the TypeInfo table; binders then cast to IEnumerable&lt;T&gt;.
+    /// Keep T[] for element types of closed array interfaces the program already has method tables for
+    /// (DI open-generic casts close T at run time but the closed IEnumerable&lt;U&gt; MT exists) and
+    /// requested array interfaces — not every TypeInfo entry. Reflection-kept types don't need one
+    /// (an array of a reference type is synthesized at run time; GetCustomAttributes' arrays come with
+    /// the attribute metadata), and keeping theirs added 0.35 MB to the TechEmpower app.
+    /// </summary>
+    private int _createInstanceInterfacesScanned, _createInstanceTypesScanned;
+
+    private void EnsureCreateInstanceArrays()
+    {
+        if (!_arrayCreateInstanceUsed) return;
+        void KeepArrayOf(ITypeSymbol element)
+        {
+            if (element is not INamedTypeSymbol named || TypeSubstitution.IsOpen(named)) return;
+            if (!named.IsReferenceType || named.TypeKind == TypeKind.Delegate) return;
+            ArrayMethodTable(named);
+        }
+        // Both lists only grow and each step is idempotent: scan only what was added since the last round.
+        for (; _createInstanceInterfacesScanned < _arrayInterfaceOrder.Count; _createInstanceInterfacesScanned++)
+        {
+            var itf = _arrayInterfaceOrder[_createInstanceInterfacesScanned];
+            if (itf.IsGenericType && itf.TypeArguments.Length == 1) KeepArrayOf(itf.TypeArguments[0]);
+        }
+        for (; _createInstanceTypesScanned < _typeMts.Count; _createInstanceTypesScanned++)
+        {
+            var type = _typeMts[_createInstanceTypesScanned].Type;
+            if (type is not INamedTypeSymbol { IsGenericType: true } named || TypeSubstitution.IsOpen(named)) continue;
+            if (named.TypeArguments.Length != 1) continue;
+            if (!s_arrayInterfaces.Contains(Mangler.MetadataName(named.OriginalDefinition))) continue;
+            // Only reference-type U, like KeepArrayOf: CreateInstance makes no other U[] than the program's
+            // own (whose casts request their interfaces), and every Dictionary's ICollection<KeyValuePair<K, V>>
+            // and every enumerator's IEnumerable<Entry> would otherwise put IList<...> on KeyValuePair[] and Entry[].
+            if (!named.TypeArguments[0].IsReferenceType) continue;
+            KeepArrayOf(named.TypeArguments[0]);
+            // So RefreshArrayInterfaceMaps puts IEnumerable<U> on U[] (open-generic binder casts).
+            RequestArrayInterface(named);
+        }
+    }
+
+    private bool EmitTypeMetadata()
+    {
+        if (_typeInfoTable.IsNull) return false;
+        var any = false;
+        while (true)
+        {
+            if (_typeInfoDone == _typeMts.Count)
+            {
+                RegisterKnownMethodTables();
+                EnsureCreateInstanceArrays();
+                if (_typeInfoDone == _typeMts.Count) SelectInterfaces();
+                if (_typeInfoDone == _typeMts.Count) break;
+            }
+            var (mt, type) = _typeMts[_typeInfoDone++];
+            any = true;
+            // Open types other than definitions (scratch tables of generic code) have no Type objects.
+            if (type is ITypeSymbol symbol && IsOpenInstance(symbol)) continue;
+            // A type that can't be described is an error of its own; keep describing the rest (and
+            // lowering what they reference) so one compile reports everything.
+            try { _typeInfoRecords.Add(TypeInfoRecordFor(mt, type)); }
+            catch (CompileError error) { Errors.Add(error); }
+        }
+        return any;
+    }
+
+    /// <summary>
+    /// Interface lists only need the interfaces a Type object can exist for (the program's interface
+    /// method tables: typeof, interface maps, generic arguments) — int alone implements ~30 generic-math
+    /// interfaces nobody asks about. Variant interfaces are kept when the program has another
+    /// instantiation of the same definition (IEnumerable&lt;string&gt; for IsAssignableFrom(IEnumerable&lt;object&gt;)),
+    /// which gives them method tables, and so entries, of their own.
+    /// </summary>
+    private void SelectInterfaces()
+    {
+        var definitions = _interfaceTables.Keys.Where(i => i.IsGenericType).Select(i => i.OriginalDefinition)
+            .ToHashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
+        foreach (var record in _typeInfoRecords.ToList())
+            foreach (var itf in record.Interfaces.OfType<INamedTypeSymbol>())
+                if (itf.IsGenericType && definitions.Contains(itf.OriginalDefinition)
+                    && itf.OriginalDefinition.TypeParameters.Any(p => p.Variance != VarianceKind.None))
+                    InterfaceMethodTable(itf);
+        if (_getInterfacesUsed)
+        {
+            // Type.GetInterfaces() lists every interface of every described type. One the program has no
+            // method table for is described lazily (FinishTypeMetadata): only what its
+            // description points at needs a method table — its definition, its arguments, and (the same
+            // way) its own interfaces. int's ~30 generic-math interfaces and each array's IList<T> family
+            // were a method table, a name and an entry each: ~190 KB of an expression-tree program.
+            var seen = new HashSet<object>(InterfaceIdentity.Instance);
+            var work = new Queue<object>(_typeInfoRecords.ToList().SelectMany(r => r.Interfaces));
+            while (work.TryDequeue(out var next))
+            {
+                if (next is HiddenInterface hidden)
+                {
+                    // A framework-internal interface: always described lazily, from its arguments.
+                    if (!seen.Add(hidden)) continue;
+                    foreach (var argument in hidden.Arguments) MetadataMethodTable(argument);
+                    foreach (var inner in ClrInterfaceOrder(hidden)) work.Enqueue(inner);
+                    continue;
+                }
+                var itf = (INamedTypeSymbol)next;
+                var key = InterfaceKey(itf);
+                if (!seen.Add(key)) continue;
+                if (_interfaceTables.ContainsKey(key) || !CanDescribeLazily(key)) { InterfaceMethodTable(itf); continue; }
+                if (key.IsGenericType)
+                {
+                    MetadataMethodTable(key.OriginalDefinition);
+                    foreach (var argument in key.TypeArguments) MetadataMethodTable(argument);
+                }
+                foreach (var inner in ClrInterfaceOrder(key)) work.Enqueue(inner);
+            }
+        }
+        RegisterKnownMethodTables();
+    }
+
+    /// <summary>
+    /// Can Type.GetInterfaces() hand out this interface without a method table (a lazy interface, csrt.h)? csrt
+    /// composes its name from its definition's and its arguments', so not nested types (their arguments
+    /// span the declaring types) nor corelib-internal ones (their names aren't .NET's).
+    /// </summary>
+    private bool CanDescribeLazily(INamedTypeSymbol itf) =>
+        itf.TypeKind == TypeKind.Interface && itf.ContainingType is null && !TypeSubstitution.IsOpen(itf)
+        && !CoreLib.IsCoreLib(itf.OriginalDefinition) && !itf.AllInterfaces.Any(TypeSubstitution.IsOpen)
+        && itf.TypeArguments.All(a => a is INamedTypeSymbol or IArrayTypeSymbol);
+
+    private void FinishTypeMetadata()
+    {
+        if (!_typeInfoTable.IsNull)
+        {
+            // Interfaces without a method table that GetInterfaces lists: lazy interface records,
+            // numbered before anything refers to them.
+            var lazyIndex = new Dictionary<object, int>(InterfaceIdentity.Instance);
+            var lazyOrder = new List<object>();
+            // What a description points at must be described already (SelectInterfaces made sure of it while
+            // types could still be added): one that isn't is left out, as interfaces without tables were before.
+            var described = _typeMts.Select(e => e.Type).OfType<ITypeSymbol>().Select(RealType).ToHashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
+            bool IsLazy(INamedTypeSymbol key) => _getInterfacesUsed && !_interfaceTables.ContainsKey(key) && CanDescribeLazily(key)
+                && (!key.IsGenericType || described.Contains(RealType(key.OriginalDefinition))) && key.TypeArguments.All(a => described.Contains(RealType(a)));
+            bool IsLazyHidden(HiddenInterface hidden) => _getInterfacesUsed && hidden.Arguments.All(a => described.Contains(RealType(a)));
+            void Collect(object entry)
+            {
+                if (entry is HiddenInterface hidden)
+                {
+                    if (!IsLazyHidden(hidden) || lazyIndex.ContainsKey(hidden)) return;
+                    lazyIndex[hidden] = lazyOrder.Count;
+                    lazyOrder.Add(hidden);
+                    foreach (var inner in ClrInterfaceOrder(hidden)) Collect(inner);
+                    return;
+                }
+                var key = InterfaceKey((INamedTypeSymbol)entry);
+                if (!IsLazy(key) || lazyIndex.ContainsKey(key)) return;
+                lazyIndex[key] = lazyOrder.Count;
+                lazyOrder.Add(key);
+                foreach (var inner in ClrInterfaceOrder(key)) Collect(inner);
+            }
+            foreach (var record in _typeInfoRecords)
+                foreach (var itf in record.Interfaces) Collect(itf);
+            Native.LLVMSetInitializer(_typeInfoTable, PackTypeInfo(lazyIndex, lazyOrder));
+        }
+        if (!_typeNameTable.IsNull)
+        {
+            RegisterKnownMethodTables();
+            var types = new List<LLVMValueRef>();
+            var codes = new List<uint>();
+            var compositions = new List<uint>();
+            var strings = new List<LLVMValueRef>();
+            var stringIndex = new Dictionary<string, uint>(StringComparer.Ordinal);
+            uint String(string text)
+            {
+                if (stringIndex.TryGetValue(text, out var known)) return known;
+                strings.Add(CString(text));
+                return stringIndex[text] = (uint)strings.Count - 1;
+            }
+            var arguments = new List<(int Position, LLVMValueRef Mt)>(); // type indices into `types`, once its entries are all known
+            // The method table of each described type (by its .NET type), for composed names' arguments.
+            var mtOf = new Dictionary<ITypeSymbol, LLVMValueRef>(SymbolEqualityComparer.Default);
+            foreach (var (mt, type) in _typeMts)
+                if (type is ITypeSymbol symbol && !IsOpenInstance(symbol)) mtOf.TryAdd(RealType(symbol), mt);
+            foreach (var (mt, type) in _typeMts)
+            {
+                // Only types whose FullName differs from the method table's name (ToString's form).
+                if (type is ITypeSymbol symbol && IsOpenInstance(symbol)) continue;
+                if (type is DisplayClassType or RuntimeTypeMarker or SynthesizedType) continue; // FullName is the method table's name
+                var real = type is GenericParameter ? null : RealType((ITypeSymbol)type);
+                if (real is not null && !HasGenericArguments(real) && !IsCoreLibInternal(real)) continue;
+                var unknown = false;
+                var fullName = real is null ? null : FullNameOf(real, ref unknown);
+                // A generic instantiation whose arguments all have method tables: the runtime composes its
+                // name from the definition's and the arguments' (csrt.h), each long name stored once.
+                types.Add(mt);
+                if (!unknown && fullName is not null && real is INamedTypeSymbol named && !IsDef(named)
+                    && ChainArguments(named) is { Count: > 0 and <= 64 } typeArguments
+                    && typeArguments.All(a => mtOf.ContainsKey(a) && AssemblyOf(a) is not null))
+                {
+                    codes.Add((uint)compositions.Count << 2 | 3);
+                    compositions.Add(String(Mangler.MetadataName(named.OriginalDefinition)));
+                    compositions.Add((uint)typeArguments.Count);
+                    foreach (var argument in typeArguments)
+                    {
+                        arguments.Add((compositions.Count, mtOf[argument]));
+                        compositions.Add(0);
+                        compositions.Add(String(AssemblyOf(argument)!));
+                    }
+                    continue;
+                }
+                // An unknown name is never read (csrt reports it as not supported): no string for it.
+                codes.Add(unknown ? 1u : fullName is null ? 0u : String(fullName) << 2 | 2);
+            }
+            var typeIndex = new Dictionary<nint, uint>();
+            for (var i = 0; i < types.Count; i++) typeIndex[types[i].Handle] = (uint)i;
+            foreach (var (position, mt) in arguments)
+            {
+                if (!typeIndex.TryGetValue(mt.Handle, out var index))
+                {
+                    typeIndex[mt.Handle] = index = (uint)types.Count;
+                    types.Add(mt);
+                }
+                compositions[position] = index;
+            }
+            var compBytes = new List<byte>();
+            static void WriteUleb(List<byte> dst, uint v)
+            {
+                while (v >= 0x80) { dst.Add((byte)((v & 0x7fu) | 0x80u)); v >>= 7; }
+                dst.Add((byte)v);
+            }
+            for (var i = 0; i < codes.Count; i++)
+            {
+                if ((codes[i] & 3u) != 3u) continue;
+                var pos = (int)(codes[i] >> 2);
+                var offset = (uint)compBytes.Count;
+                var argCount = compositions[pos + 1];
+                WriteUleb(compBytes, compositions[pos]);
+                WriteUleb(compBytes, argCount);
+                for (var k = 0; k < (int)argCount; k++)
+                {
+                    WriteUleb(compBytes, compositions[pos + 2 + 2 * k]);
+                    WriteUleb(compBytes, compositions[pos + 2 + 2 * k + 1]);
+                }
+                codes[i] = (offset << 2) | 3u;
+            }
+            var narrowCodes = codes.All(c => c <= ushort.MaxValue);
+            var encodedCodes = narrowCodes
+                ? TablePart("csharpc.typenames.codes", Llvm.I16, [.. codes.Select(w => Llvm.ConstUInt(Llvm.I16, w))])
+                : TablePart("csharpc.typenames.codes", Llvm.I32, [.. codes.Select(w => Llvm.ConstUInt(Llvm.I32, w))]);
+            var encodedCompositions = TablePart("csharpc.typenames.compositions", Llvm.I8, [.. compBytes.Select(b => Llvm.ConstUInt(Llvm.I8, b))]);
+            Native.LLVMSetInitializer(_typeNameTable, Llvm.ConstStruct(Llvm.ConstInt(Llvm.I32, codes.Count), Llvm.ConstInt(Llvm.I32, narrowCodes ? 1 : 0),
+                TablePart("csharpc.typenames.types", Llvm.Ptr, types), encodedCodes, TablePart("csharpc.typenames.strings", Llvm.Ptr, strings), encodedCompositions));
+        }
+    }
+
+    private LLVMValueRef TablePart(string name, LLVMTypeRef type, List<LLVMValueRef> entries)
+    {
+        if (entries.Count == 0) return LlvmContext.Null(Llvm.Ptr);
+        var init = LlvmContext.ConstArray(type, [.. entries]);
+        return Module.AddGlobal(name, Native.LLVMTypeOf(init), init, constant: true, linkage: LLVMLinkage.Private);
+    }
+
+    /// <summary>
+    /// A type's interfaces in CoreCLR's order (Type.GetInterfaces): the base class's first, then each
+    /// interface in metadata order followed by the interfaces it inherits, each listed once
+    /// (string: IComparable, IEnumerable, IConvertible, IEnumerable`1, ..., ISpanParsable`1, IParsable`1).
+    /// A framework type's (and a framework interface's) are the implementation assembly's, which lists
+    /// them in that order and includes the framework-internal ones (HiddenInterface); the reference
+    /// assemblies Roslyn reads sort them alphabetically and leave those out. <paramref name="exact"/>
+    /// is false when that list couldn't be mapped onto the program's types: the answer would be wrong.
+    /// </summary>
+    private List<object> ClrInterfaceOrder(object type, out bool exact)
+    {
+        var order = new List<object>();
+        var seen = new HashSet<object>(InterfaceIdentity.Instance);
+        var ok = true;
+        void Expand(object itf)
+        {
+            if (!seen.Add(itf)) return;
+            order.Add(itf);
+            foreach (var inherited in DeclaredInterfaces(itf, ref ok)) Expand(inherited);
+        }
+        var chain = new List<object>();
+        if (type is INamedTypeSymbol { TypeKind: not TypeKind.Interface } named)
+            for (var t = named; t is not null; t = t.BaseType) chain.Insert(0, t);
+        else chain.Add(type);
+        foreach (var t in chain)
+            foreach (var itf in DeclaredInterfaces(t, ref ok)) Expand(itf);
+        // Anything Roslyn reports that the walk missed (it shouldn't) still belongs to the set.
+        if (type is INamedTypeSymbol symbol)
+            foreach (var itf in symbol.AllInterfaces) Expand(itf);
+        exact = ok;
+        return order;
+    }
+
+    private List<object> ClrInterfaceOrder(object type) => ClrInterfaceOrder(type, out _);
+
+    /// <summary>
+    /// An interface internal to the framework (IBinaryIntegerParseAndFormatInfo&lt;int&gt; on int, ITupleInternal
+    /// on Tuple&lt;T&gt;): reference assemblies leave it out, so there is no symbol, but Type.GetInterfaces lists it.
+    /// </summary>
+    private sealed record HiddenInterface(string FullName, string Namespace, string Name, IReadOnlyList<ITypeSymbol> Arguments,
+        string Assembly, IReadOnlyList<int> Variances)
+    {
+        public string Key { get; } = FullName + "[" + string.Join(",", Arguments.Select(IdentityKey)) + "]";
+    }
+
+    /// <summary>Interface identity across symbols and HiddenInterfaces.</summary>
+    private sealed class InterfaceIdentity : IEqualityComparer<object>
+    {
+        public static readonly InterfaceIdentity Instance = new();
+        public new bool Equals(object? a, object? b) => a is HiddenInterface x
+            ? b is HiddenInterface y && x.Key == y.Key
+            : a is ISymbol sa && b is ISymbol sb && SymbolEqualityComparer.Default.Equals(sa, sb);
+        public int GetHashCode(object o) => o is HiddenInterface h ? h.Key.GetHashCode(StringComparison.Ordinal) : SymbolEqualityComparer.Default.GetHashCode((ISymbol)o);
+    }
+
+    /// <summary>
+    /// The interfaces a type declares, in metadata order: for a shared-framework type, its implementation
+    /// assembly's (with the type's arguments substituted); otherwise Roslyn's (source order, or the
+    /// metadata of the assembly the type comes from).
+    /// </summary>
+    private IReadOnlyList<object> DeclaredInterfaces(object type, ref bool exact)
+    {
+        if (type is HiddenInterface hidden)
+            return SharedFramework.InterfacesOf(hidden.Assembly, hidden.FullName) is { } own ? MapInterfaces(own, hidden.Arguments, ref exact) : [];
+        var named = (INamedTypeSymbol)type;
+        var definition = named.OriginalDefinition;
+        if (!definition.DeclaringSyntaxReferences.IsEmpty || definition.ContainingAssembly is not { } assembly || CoreLib.IsCoreLib(definition)
+            || SharedFramework.InterfacesOf(Frontend.TwinReference.OriginalName(assembly.Name), Mangler.MetadataName(definition)) is not { } metadata)
+            return named.Interfaces;
+        var mapped = MapInterfaces(metadata, ChainArguments(named), ref exact);
+        return mapped;
+    }
+
+    private List<object> MapInterfaces(TypeInterfaces metadata, IReadOnlyList<ITypeSymbol> arguments, ref bool exact)
+    {
+        var result = new List<object>();
+        foreach (var signature in metadata.Interfaces)
+        {
+            if (signature is not MetadataNamed named) { exact = false; continue; }
+            var typeArguments = new List<ITypeSymbol>();
+            foreach (var argument in named.Arguments)
+                if (MapType(argument, arguments) is { } mapped) typeArguments.Add(mapped);
+                else exact = false;
+            if (typeArguments.Count != named.Arguments.Count) continue;
+            if (Compilation.GetTypeByMetadataName(named.FullName) is { TypeKind: TypeKind.Interface } definition)
+            {
+                if (typeArguments.Count == 0) result.Add(definition);
+                else if (definition.ContainingType is null && definition.Arity == typeArguments.Count) result.Add(definition.Construct([.. typeArguments]));
+                else exact = false;
+            }
+            else if (named.Declaring is null && SharedFramework.InterfacesOf(metadata.Assembly, named.FullName) is { } own)
+                result.Add(new HiddenInterface(named.FullName, named.Namespace, named.Name, typeArguments, own.Assembly, own.Variances));
+            else exact = false;
+        }
+        return result;
+    }
+
+    /// <summary>A metadata signature's type in the program, with the declaring type's arguments for its generic parameters.</summary>
+    private ITypeSymbol? MapType(MetadataTypeSig signature, IReadOnlyList<ITypeSymbol> arguments)
+    {
+        switch (signature)
+        {
+            case MetadataGenericParameter p: return p.Index < arguments.Count ? arguments[p.Index] : null;
+            case MetadataPrimitive p:
+                SpecialType? special = p.Code switch
+                {
+                    System.Reflection.Metadata.PrimitiveTypeCode.Boolean => SpecialType.System_Boolean,
+                    System.Reflection.Metadata.PrimitiveTypeCode.Char => SpecialType.System_Char,
+                    System.Reflection.Metadata.PrimitiveTypeCode.SByte => SpecialType.System_SByte,
+                    System.Reflection.Metadata.PrimitiveTypeCode.Byte => SpecialType.System_Byte,
+                    System.Reflection.Metadata.PrimitiveTypeCode.Int16 => SpecialType.System_Int16,
+                    System.Reflection.Metadata.PrimitiveTypeCode.UInt16 => SpecialType.System_UInt16,
+                    System.Reflection.Metadata.PrimitiveTypeCode.Int32 => SpecialType.System_Int32,
+                    System.Reflection.Metadata.PrimitiveTypeCode.UInt32 => SpecialType.System_UInt32,
+                    System.Reflection.Metadata.PrimitiveTypeCode.Int64 => SpecialType.System_Int64,
+                    System.Reflection.Metadata.PrimitiveTypeCode.UInt64 => SpecialType.System_UInt64,
+                    System.Reflection.Metadata.PrimitiveTypeCode.Single => SpecialType.System_Single,
+                    System.Reflection.Metadata.PrimitiveTypeCode.Double => SpecialType.System_Double,
+                    System.Reflection.Metadata.PrimitiveTypeCode.IntPtr => SpecialType.System_IntPtr,
+                    System.Reflection.Metadata.PrimitiveTypeCode.UIntPtr => SpecialType.System_UIntPtr,
+                    System.Reflection.Metadata.PrimitiveTypeCode.Object => SpecialType.System_Object,
+                    System.Reflection.Metadata.PrimitiveTypeCode.String => SpecialType.System_String,
+                    _ => null,
+                };
+                return special is { } st ? Compilation.GetSpecialType(st) : null;
+            case MetadataArray a:
+                return MapType(a.Element, arguments) is { } element ? Compilation.CreateArrayTypeSymbol(element, Math.Max(1, a.Rank)) : null;
+            case MetadataPointer p:
+                return MapType(p.Element, arguments) is { } pointed ? Compilation.CreatePointerTypeSymbol(pointed) : null;
+            case MetadataNamed n:
+                if (Compilation.GetTypeByMetadataName(n.FullName) is not { } definition) return null;
+                if (n.Arguments.Count == 0) return definition;
+                var mapped = n.Arguments.Select(x => MapType(x, arguments)).ToList();
+                if (mapped.Any(x => x is null) || definition.ContainingType is not null || definition.Arity != mapped.Count) return null;
+                return definition.Construct([.. mapped!]);
+            default: return null;
+        }
+    }
+
+    /// <summary>The record of a HiddenInterface: no definition Type (csrt reports that as not supported).</summary>
+    private TypeInfoRecord HiddenInterfaceRecord(HiddenInterface hidden)
+    {
+        var none = LlvmContext.Null(Llvm.Ptr);
+        var variance = 0;
+        for (var k = 0; k < hidden.Variances.Count && k < hidden.Arguments.Count && k < 16; k++) variance |= (hidden.Variances[k] & 3) << (2 * k);
+        var flags = TI.Interface | TI.Abstract | TI.NotPublic | TI.ReferenceType
+            | (hidden.Arguments.Count > 0 ? TI.GenericType | TI.ConstructedGeneric : TI.TypeDefinition);
+        var assembly = AssemblyOf(Compilation.GetSpecialType(SpecialType.System_Object)) is { } coreLib && hidden.Assembly == "System.Private.CoreLib"
+            ? CString(coreLib) : none;
+        return new TypeInfoRecord
+        {
+            Fields = [none, none, none, none, none], Arguments = [.. hidden.Arguments.Select(MetadataMethodTable)],
+            Namespace = CString(hidden.Namespace), Assembly = assembly, Flags = flags, Rank = 0, Variance = variance, Interfaces = ClrInterfaceOrder(hidden),
+        };
+    }
+
+    /// <summary>The record of an interface only GetInterfaces lists (CanDescribeLazily).</summary>
+    private TypeInfoRecord LazyInterfaceRecord(INamedTypeSymbol itf)
+    {
+        var none = LlvmContext.Null(Llvm.Ptr);
+        var variance = VarianceBits(itf.OriginalDefinition, 0);
+        return new TypeInfoRecord
+        {
+            Fields = [none, none, none, itf.IsGenericType ? MetadataMethodTable(itf.OriginalDefinition) : none, none],
+            Arguments = [.. itf.TypeArguments.Select(MetadataMethodTable)],
+            Namespace = NamespaceOf(itf) is { } ns ? CString(ns) : none, Assembly = AssemblyOf(itf) is { } assembly ? CString(assembly) : none,
+            Flags = TypeFlags(RealType(itf)), Rank = 0, Variance = variance, Interfaces = ClrInterfaceOrder(itf),
+        };
+    }
+
+    /// <summary>
+    /// The csrt_TypeInfoTable (csrt.h): pointer-free records that refer to types by index, with each distinct argument or interface
+    /// list and each namespace/assembly pair stored once.
+    /// </summary>
+    private LLVMValueRef PackTypeInfo(Dictionary<object, int> lazyIndex, List<object> lazyOrder)
+    {
+        var records = _typeInfoRecords.ToList();
+        foreach (var lazy in lazyOrder) records.Add(lazy is HiddenInterface hidden ? HiddenInterfaceRecord(hidden) : LazyInterfaceRecord((INamedTypeSymbol)lazy));
+
+        var types = new List<LLVMValueRef>();
+        var typeIndex = new Dictionary<nint, uint>();
+        foreach (var record in _typeInfoRecords)
+        {
+            types.Add(record.Fields[0]);
+            typeIndex.Add(record.Fields[0].Handle, (uint)types.Count);
+        }
+        uint Ref(LLVMValueRef mt)
+        {
+            if (mt.Handle == LlvmContext.Null(Llvm.Ptr).Handle) return 0;
+            if (typeIndex.TryGetValue(mt.Handle, out var known)) return known;
+            types.Add(mt); // referred to, not described
+            return typeIndex[mt.Handle] = (uint)types.Count;
+        }
+
+        // Every reference first: a lazy interface's number follows all of the types'.
+        const uint LazyTag = 0x80000000;
+        var lists = new List<uint>();
+        var lazyPositions = new List<int>(); // a variance word may have any bit set: only these words are lazy interfaces
+        var listStarts = new Dictionary<string, uint>(StringComparer.Ordinal);
+        uint List(List<uint> items, uint? variance)
+        {
+            var key = string.Join(',', items) + "|" + variance;
+            if (listStarts.TryGetValue(key, out var start)) return start;
+            listStarts[key] = start = (uint)lists.Count;
+            lists.Add((uint)items.Count);
+            foreach (var item in items)
+            {
+                if ((item & LazyTag) != 0) lazyPositions.Add(lists.Count);
+                lists.Add(item);
+            }
+            if (variance is { } v) lists.Add(v);
+            return start;
+        }
+        uint? InterfaceRef(object entry)
+        {
+            object key = entry;
+            if (entry is INamedTypeSymbol itf)
+            {
+                var symbolKey = InterfaceKey(itf);
+                if (_interfaceTables.TryGetValue(symbolKey, out var mt)) return Ref(mt);
+                key = symbolKey;
+            }
+            return lazyIndex.TryGetValue(key, out var index) ? LazyTag | (uint)index : null;
+        }
+        var names = new List<LLVMValueRef>();
+        var nameIndex = new Dictionary<(nint, nint), int>();
+        int Names(LLVMValueRef ns, LLVMValueRef assembly)
+        {
+            if (nameIndex.TryGetValue((ns.Handle, assembly.Handle), out var known)) return known;
+            names.Add(Llvm.ConstStruct(ns, assembly));
+            return nameIndex[(ns.Handle, assembly.Handle)] = names.Count - 1;
+        }
+        List([], 0); // no arguments (and, when interfaces refer to it, no interfaces)
+        var packed = new List<LLVMValueRef>();
+        foreach (var record in records)
+        {
+            var arguments = record.Arguments.Select(Ref).ToList();
+            var interfaces = record.Interfaces.Select(InterfaceRef).OfType<uint>().ToList();
+            var flags = record.Flags | (ulong)checked((ushort)record.Rank) << TI.RankShift;
+            LLVMValueRef Word(uint value) => Llvm.ConstUInt(Llvm.I32, value);
+            packed.Add(Llvm.ConstStruct(Word((uint)flags), Word((uint)(flags >> 32)),
+                Word(Ref(record.Fields[1])), Word(Ref(record.Fields[2])), Word(Ref(record.Fields[3])), Word(Ref(record.Fields[4])),
+                Word(List(arguments, (uint)record.Variance)), Word(interfaces.Count == 0 ? 0 : List(interfaces, null)), Word((uint)Names(record.Namespace, record.Assembly))));
+        }
+        foreach (var position in lazyPositions) lists[position] = (uint)types.Count + 1 + (lists[position] & ~LazyTag);
+        var refs = lists.Select(r => Llvm.ConstUInt(Llvm.I32, r)).ToList();
+        var lazyNames = lazyOrder.Select(lazy => CString(lazy is HiddenInterface hidden ? hidden.FullName
+            : Mangler.MetadataName(((INamedTypeSymbol)lazy).IsGenericType ? ((INamedTypeSymbol)lazy).OriginalDefinition : (INamedTypeSymbol)lazy))).ToList();
+        var recordType = Llvm.Struct([.. Enumerable.Repeat(Llvm.I32, 9)]);
+        return Llvm.ConstStruct(Llvm.ConstInt(Llvm.I32, _typeInfoRecords.Count), Llvm.ConstInt(Llvm.I32, types.Count), Llvm.ConstInt(Llvm.I32, lazyOrder.Count),
+            Llvm.ConstInt(Llvm.I32, 0), TablePart("csharpc.typeinfo.types", Llvm.Ptr, types), TablePart("csharpc.typeinfo.records", recordType, packed), TablePart("csharpc.typeinfo.refs", Llvm.I32, refs),
+            TablePart("csharpc.typeinfo.names", Llvm.Struct(Llvm.Ptr, Llvm.Ptr), names), TablePart("csharpc.typeinfo.lazynames", Llvm.Ptr, lazyNames));
+    }
+
+    private INamedTypeSymbol InterfaceKey(INamedTypeSymbol itf) => (INamedTypeSymbol)CoreLib.Unmap(TypeSubstitution.EraseTupleNames(itf, Compilation));
+
+    /// <summary>Method tables kept in per-kind caches (classes, structs, enums, interfaces) and the runtime's own.</summary>
+    private void RegisterKnownMethodTables()
+    {
+        foreach (var layout in _layouts.Values)
+            if (!layout.MethodTable.IsNull) RegisterTypeMethodTable(layout.MethodTable, layout.Type);
+        foreach (var layout in _structs.Values)
+            if (!layout.MethodTable.IsNull) RegisterTypeMethodTable(layout.MethodTable, layout.Type);
+        foreach (var (type, mt) in _enumMethodTables) RegisterTypeMethodTable(mt, type);
+        foreach (var (type, mt) in _interfaceTables) RegisterTypeMethodTable(mt, type);
+        RegisterTypeMethodTable(ExternalGlobal("csrt_Object_MT"), Compilation.GetSpecialType(SpecialType.System_Object));
+        RegisterTypeMethodTable(ExternalGlobal("csrt_String_MT"), Compilation.GetSpecialType(SpecialType.System_String));
+        // Type objects themselves, which System.Linq.Expressions reflects over (Expression.Constant(typeof(int),
+        // typeof(Type)) checks typeof(Type).IsAssignableFrom(value.GetType())); only its programs pay for the entry.
+        if (UsesLinqExpressions || !_reflectionTable.IsNull) // a Type passed to Invoke as an argument, or tested against Type, is an instance of it too
+            RegisterTypeMethodTable(ExternalGlobal("csrt_Type_MT"), RuntimeTypeMarker.Instance);
+        // Boxed primitives the program uses (boxing references these without going through typeof).
+        foreach (var special in s_boxedPrimitives)
+        {
+            var type = Compilation.GetSpecialType(special);
+            if (_globals.TryGetValue($"csrt_Boxed_{type.MetadataName}_MT", out var mt)) RegisterTypeMethodTable(mt, type);
+        }
+        foreach (var (table, name) in s_boxedRuntimeTypes)
+            if (_globals.TryGetValue(table, out var mt) && Compilation.GetTypeByMetadataName(name) is { } type) RegisterTypeMethodTable(mt, type);
+    }
+
+    /// <summary>System.RuntimeType, the class of csharpc's Type objects (csrt_Type_MT): internal to CoreLib, so no symbol.</summary>
+    private sealed class RuntimeTypeMarker
+    {
+        public static readonly RuntimeTypeMarker Instance = new();
+    }
+
+    private TypeInfoRecord RuntimeTypeRecord(LLVMValueRef mt)
+    {
+        var none = LlvmContext.Null(Llvm.Ptr);
+        var typeInfo = Compilation.GetTypeByMetadataName("System.Reflection.TypeInfo")!;
+        var assembly = AssemblyOf(Compilation.GetSpecialType(SpecialType.System_Object));
+        return new TypeInfoRecord
+        {
+            Fields = [mt, MetadataMethodTable(typeInfo), none, none, none],
+            Namespace = CString("System"), Assembly = assembly is null ? none : CString(assembly),
+            Flags = TI.Class | TI.Sealed | TI.NotPublic | TI.TypeDefinition | TI.ReferenceType,
+            Rank = 0, Variance = 0, Interfaces = ClrInterfaceOrder(typeInfo, out _),
+        };
+    }
+
+    private static readonly SpecialType[] s_boxedPrimitives =
+    [
+        SpecialType.System_Int32, SpecialType.System_Int64, SpecialType.System_UInt32, SpecialType.System_UInt64,
+        SpecialType.System_Int16, SpecialType.System_UInt16, SpecialType.System_Byte, SpecialType.System_SByte,
+        SpecialType.System_Double, SpecialType.System_Single, SpecialType.System_Boolean, SpecialType.System_Char,
+        SpecialType.System_IntPtr, SpecialType.System_UIntPtr,
+    ];
+
+    private static readonly (string Table, string Type)[] s_boxedRuntimeTypes =
+    [
+        ("csrt_Boxed_Decimal_MT", "System.Decimal"), ("csrt_Boxed_TimeSpan_MT", "System.TimeSpan"),
+        ("csrt_Boxed_DateTime_MT", "System.DateTime"),
+        ("csrt_Boxed_Int128_MT", "System.Int128"), ("csrt_Boxed_UInt128_MT", "System.UInt128"),
+    ];
+
+    /// <summary>The method table reflection hands out for a type (typeof's).</summary>
+    private LLVMValueRef MetadataMethodTable(ITypeSymbol type) => TypeMethodTable(type, null!);
+
+    /// <summary>The Type object of a generic parameter: name only ("T"), described by the metadata table.</summary>
+    private LLVMValueRef GenericParameterMethodTable(INamedTypeSymbol owner, int position)
+    {
+        var parameters = ChainArguments(owner);
+        var parameter = (ITypeParameterSymbol)parameters[position];
+        var key = "typeparam:" + IdentityKey(owner) + ":" + position;
+        if (_arrayMethodTables.TryGetValue(key, out var existing)) return existing;
+        var init = Llvm.ConstStruct(ExternalGlobal("csrt_Object_MT"), CString(parameter.Name), Llvm.ConstInt(Llvm.I32, 0), Llvm.ConstInt(Llvm.I32, 0),
+            LlvmContext.Null(Llvm.Ptr), Llvm.ConstInt(Llvm.I32, 0), Llvm.ConstInt(Llvm.I32, 0));
+        var global = Module.AddGlobal("csrt.typeparam." + parameter.Name, Native.LLVMTypeOf(init), init, constant: true, linkage: LLVMLinkage.Private);
+        RegisterTypeMethodTable(global, new GenericParameter(owner, parameter, position));
+        return _arrayMethodTables[key] = global;
+    }
+
+    private TypeInfoRecord TypeInfoRecordFor(LLVMValueRef mt, object described)
+    {
+        if (described is DisplayClassType displayClass) return DisplayClassRecord(mt, displayClass);
+        if (described is SynthesizedType synthesized) return SynthesizedRecord(mt, synthesized);
+        if (described is RuntimeTypeMarker) return RuntimeTypeRecord(mt);
+        var none = LlvmContext.Null(Llvm.Ptr);
+        LLVMValueRef baseMt = none, element = none, definition = none, declaring = none;
+        IReadOnlyList<LLVMValueRef> arguments = [];
+        LLVMValueRef namespaceName = none, assembly = none;
+        int rank = 0, variance = 0;
+        ulong flags;
+        List<object> interfaces = [];
+        LLVMValueRef Str(string? s) => s is null ? none : CString(s);
+
+        if (described is GenericParameter gp)
+        {
+            var p = gp.Parameter;
+            var valueType = p.HasValueTypeConstraint || p.HasUnmanagedTypeConstraint;
+            flags = TI.GenericParameter | TI.ContainsGenericParameters | TI.Public | TI.Nested | TI.Visible
+                | (valueType ? TI.ValueType : TI.Class) | (p.IsReferenceType ? TI.ReferenceType : 0);
+            var constraint = valueType ? Compilation.GetSpecialType(SpecialType.System_ValueType)
+                : p.ConstraintTypes.FirstOrDefault(c => c.TypeKind == TypeKind.Class) ?? Compilation.GetSpecialType(SpecialType.System_Object);
+            if (TypeSubstitution.IsOpen(constraint)) flags |= TI.NoHierarchy;
+            else baseMt = MetadataMethodTable(constraint);
+            declaring = MetadataMethodTable(gp.Owner);
+            rank = gp.Position;
+            variance = GenericParameterAttributes((ITypeParameterSymbol)ChainArguments((INamedTypeSymbol)CoreLib.Unmap(gp.Owner))[gp.Position]);
+            namespaceName = Str(NamespaceOf(gp.Owner));
+            assembly = Str(AssemblyOf(gp.Owner));
+        }
+        else
+        {
+            var type = RealType((ITypeSymbol)described);
+            flags = TypeFlags(type);
+            assembly = Str(AssemblyOf(type));
+            switch (type)
+            {
+                case IArrayTypeSymbol array:
+                    baseMt = MetadataMethodTable(Compilation.GetSpecialType(SpecialType.System_Array));
+                    element = MetadataMethodTable(array.ElementType);
+                    rank = array.Rank;
+                    // System.Array's interfaces; IList<T> & co. are answered from the element type
+                    // (CSRT_TI_ARRAY_INTERFACE in type.c), covariance included.
+                    // GetInterfaces lists them too for a one-dimensional array (T[]: IList`1, ICollection`1,
+                    // IEnumerable`1, IReadOnlyList`1, IReadOnlyCollection`1 after Array's own).
+                    interfaces = ClrInterfaceOrder(Compilation.GetSpecialType(SpecialType.System_Array), out var arrayExact);
+                    if (!arrayExact) flags |= TI.InterfacesInexact;
+                    if (array.IsSZArray && array.ElementType is not IPointerTypeSymbol and not IFunctionPointerTypeSymbol)
+                        foreach (var generic in new[] { SpecialType.System_Collections_Generic_IList_T, SpecialType.System_Collections_Generic_ICollection_T,
+                                     SpecialType.System_Collections_Generic_IEnumerable_T, SpecialType.System_Collections_Generic_IReadOnlyList_T,
+                                     SpecialType.System_Collections_Generic_IReadOnlyCollection_T })
+                            interfaces.Add(Compilation.GetSpecialType(generic).Construct(array.ElementType));
+                    // No generic arguments, as NativeAOT (the JIT reports the innermost element type's).
+                    break;
+                case IPointerTypeSymbol pointer:
+                    element = MetadataMethodTable(pointer.PointedAtType);
+                    break;
+                case INamedTypeSymbol named:
+                {
+                    // An enum's `element` is its underlying type (Type.GetEnumUnderlyingType; GetElementType is null).
+                    if (named is { TypeKind: TypeKind.Enum, EnumUnderlyingType: { } underlyingType }) element = MetadataMethodTable(underlyingType);
+                    if (named.TypeKind != TypeKind.Interface && named.BaseType is { } baseType)
+                    {
+                        if (TypeSubstitution.IsOpen(baseType)) flags |= TI.NoHierarchy;
+                        else baseMt = MetadataMethodTable(baseType);
+                    }
+                    if (named.AllInterfaces.Any(TypeSubstitution.IsOpen)) flags |= TI.NoInterfaces;
+                    else
+                    {
+                        interfaces = ClrInterfaceOrder(named, out var exact);
+                        // The framework's list couldn't be read faithfully: Type.GetInterfaces() says so (csrt).
+                        if (!exact) flags |= TI.InterfacesInexact;
+                    }
+                    var chain = ChainArguments(named);
+                    if (chain.Count > 0)
+                    {
+                        definition = MetadataMethodTable(named.OriginalDefinition);
+                        var owner = named.OriginalDefinition;
+                        arguments = IsDef(named)
+                            ? [.. chain.Select((_, i) => GenericParameterMethodTable(owner, i))]
+                            : [.. chain.Select(MetadataMethodTable)];
+                        if (!IsDef(named)) variance = VarianceBits(named.OriginalDefinition, chain.Count - named.TypeParameters.Length);
+                    }
+                    if (named.ContainingType is { } outer) declaring = MetadataMethodTable(outer.OriginalDefinition);
+                    break;
+                }
+            }
+        }
+        return new TypeInfoRecord
+        {
+            Fields = [mt, baseMt, element, definition, declaring], Arguments = arguments,
+            Namespace = namespaceName, Assembly = assembly, Flags = flags,
+            Rank = rank, Variance = variance, Interfaces = interfaces,
+        };
+    }
+
+    /// <summary>
+    /// csrt_TypeInfo.variance of an instantiation: 2 bits for each of the first 16 arguments (the type's own follow
+    /// <paramref name="offset"/> of its declaring types'); csrt asks the definition's parameters about the rest.
+    /// </summary>
+    private static int VarianceBits(INamedTypeSymbol definition, int offset)
+    {
+        var variance = 0;
+        for (var k = 0; k < definition.TypeParameters.Length && offset + k < 16; k++)
+            variance |= definition.TypeParameters[k].Variance switch { VarianceKind.Out => 1, VarianceKind.In => 2, _ => 0 } << (2 * (offset + k));
+        return variance;
+    }
+
+    /// <summary>System.Reflection.GenericParameterAttributes as the compiler writes them in metadata.</summary>
+    private static int GenericParameterAttributes(ITypeParameterSymbol p) =>
+        p.Variance switch { VarianceKind.Out => 1, VarianceKind.In => 2, _ => 0 }
+        | (p.HasReferenceTypeConstraint ? 4 : 0)
+        | (p.HasValueTypeConstraint || p.HasUnmanagedTypeConstraint ? 8 | 16 : 0) // struct (and unmanaged) also says new()
+        | (p.HasConstructorConstraint ? 16 : 0)
+        | (p.AllowsRefLikeType ? 32 : 0);
+
+    private static readonly string[] s_arrayInterfaces =
+    [
+        "System.Collections.Generic.IList`1", "System.Collections.Generic.ICollection`1", "System.Collections.Generic.IEnumerable`1",
+        "System.Collections.Generic.IReadOnlyList`1", "System.Collections.Generic.IReadOnlyCollection`1",
+    ];
+
+    /// <summary>csrt_TypeInfo flags (csrt.h, CSRT_TI_*).</summary>
+    private static class TI
+    {
+        public const ulong Class = 1 << 0, ValueType = 1 << 1, Enum = 1 << 2, Array = 1 << 3, Primitive = 1 << 4, Abstract = 1 << 5,
+            Sealed = 1 << 6, Interface = 1 << 7, Public = 1 << 8, NotPublic = 1 << 9, Nested = 1 << 10, NestedPublic = 1 << 11,
+            NestedPrivate = 1 << 12, NestedAssembly = 1 << 13, NestedFamily = 1 << 14, NestedFamOrAssem = 1 << 15,
+            NestedFamAndAssem = 1 << 16, Visible = 1 << 17, GenericType = 1 << 18, GenericDefinition = 1 << 19,
+            ConstructedGeneric = 1 << 20, GenericParameter = 1 << 21, ContainsGenericParameters = 1 << 22, Pointer = 1 << 23,
+            SZArray = 1 << 24, VariableBoundArray = 1 << 25, TypeDefinition = 1 << 26, ByRefLike = 1 << 27, Nullable = 1 << 28,
+            HasElementType = 1 << 29;
+        public const ulong ReferenceType = 1UL << 32, NoHierarchy = 1UL << 33, Serializable = 1UL << 34,
+            ArrayInterface = 1UL << 35, NoInterfaces = 1UL << 36, InterfacesInexact = 1UL << 37;
+        public const ulong MetadataSerializable = 1UL << 31, BeforeFieldInit = 1UL << 38, SequentialLayout = 1UL << 39, ExplicitLayout = 1UL << 44, SpecialName = 1UL << 47;
+        public const int ElementClassShift = 40, StringFormatShift = 45, RankShift = 48;
+    }
+
+    /// <summary>The Type property a flag answers, by getter name (BclValueTypes.Reflection.cs).</summary>
+    internal static readonly IReadOnlyDictionary<string, ulong> TypeFlagProperties = new Dictionary<string, ulong>
+    {
+        ["IsClass"] = TI.Class, ["IsValueType"] = TI.ValueType, ["IsEnum"] = TI.Enum, ["IsArray"] = TI.Array,
+        ["IsPrimitive"] = TI.Primitive, ["IsAbstract"] = TI.Abstract, ["IsSealed"] = TI.Sealed, ["IsInterface"] = TI.Interface,
+        ["IsPublic"] = TI.Public, ["IsNotPublic"] = TI.NotPublic, ["IsNested"] = TI.Nested, ["IsNestedPublic"] = TI.NestedPublic,
+        ["IsNestedPrivate"] = TI.NestedPrivate, ["IsNestedAssembly"] = TI.NestedAssembly, ["IsNestedFamily"] = TI.NestedFamily,
+        ["IsNestedFamORAssem"] = TI.NestedFamOrAssem, ["IsNestedFamANDAssem"] = TI.NestedFamAndAssem, ["IsVisible"] = TI.Visible,
+        ["IsGenericType"] = TI.GenericType, ["IsGenericTypeDefinition"] = TI.GenericDefinition,
+        ["IsConstructedGenericType"] = TI.ConstructedGeneric, ["IsGenericParameter"] = TI.GenericParameter,
+        ["IsGenericTypeParameter"] = TI.GenericParameter, ["ContainsGenericParameters"] = TI.ContainsGenericParameters,
+        ["IsPointer"] = TI.Pointer, ["IsSZArray"] = TI.SZArray, ["IsVariableBoundArray"] = TI.VariableBoundArray,
+        ["IsTypeDefinition"] = TI.TypeDefinition, ["IsByRefLike"] = TI.ByRefLike, ["HasElementType"] = TI.HasElementType,
+        ["IsSerializable"] = TI.Serializable,
+    };
+
+    private ulong TypeFlags(ITypeSymbol type)
+    {
+        switch (type)
+        {
+            case IArrayTypeSymbol array:
+                return TI.Class | TI.Public | TI.Sealed | TI.Array | TI.HasElementType | TI.ReferenceType | TI.Serializable | TI.MetadataSerializable
+                    | (array.IsSZArray ? TI.SZArray : TI.VariableBoundArray) | (IsVisible(array.ElementType) ? TI.Visible : 0);
+            case IPointerTypeSymbol pointer:
+                return TI.Class | TI.Public | TI.Pointer | TI.HasElementType | (IsVisible(pointer.PointedAtType) ? TI.Visible : 0);
+            case INamedTypeSymbol named:
+            {
+                ulong f = 0;
+                if (named.TypeKind == TypeKind.Interface) f |= TI.Interface | TI.Abstract;
+                else if (named.IsValueType) f |= TI.ValueType;
+                else f |= TI.Class;
+                if (named.TypeKind == TypeKind.Enum) f |= TI.Enum;
+                if (named.SpecialType is SpecialType.System_Boolean or SpecialType.System_Char or SpecialType.System_SByte or SpecialType.System_Byte
+                    or SpecialType.System_Int16 or SpecialType.System_UInt16 or SpecialType.System_Int32 or SpecialType.System_UInt32
+                    or SpecialType.System_Int64 or SpecialType.System_UInt64 or SpecialType.System_Single or SpecialType.System_Double
+                    or SpecialType.System_IntPtr or SpecialType.System_UIntPtr)
+                    f |= TI.Primitive;
+                if (named.IsAbstract || named.IsStatic) f |= TI.Abstract;
+                if (named.TypeKind != TypeKind.Interface && (named.IsSealed || named.IsStatic || named.IsValueType || named.TypeKind == TypeKind.Delegate))
+                    f |= TI.Sealed;
+                if (named.ContainingType is null)
+                    f |= IsPublicType(named) ? TI.Public : TI.NotPublic;
+                else
+                    f |= TI.Nested | NestedAccessibility(named) switch
+                    {
+                        Accessibility.Public => TI.NestedPublic,
+                        Accessibility.Private => TI.NestedPrivate,
+                        Accessibility.Internal => TI.NestedAssembly,
+                        Accessibility.Protected => TI.NestedFamily,
+                        Accessibility.ProtectedOrInternal => TI.NestedFamOrAssem,
+                        Accessibility.ProtectedAndInternal => TI.NestedFamAndAssem,
+                        _ => 0,
+                    };
+                if (IsVisible(named)) f |= TI.Visible;
+                if (ChainArguments(named).Count > 0)
+                    f |= TI.GenericType | (IsDef(named) ? TI.GenericDefinition : TI.ConstructedGeneric);
+                if (IsDef(named)) f |= TI.TypeDefinition;
+                if (TypeSubstitution.IsOpen(named)) f |= TI.ContainsGenericParameters;
+                if (named.IsRefLikeType) f |= TI.ByRefLike;
+                if (named.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T) f |= TI.Nullable;
+                if (named.IsReferenceType) f |= TI.ReferenceType;
+                if (IsSerializable(named)) f |= TI.Serializable;
+                f |= MetadataFlags(named);
+                if (!IsDef(named) && s_arrayInterfaces.Contains(Mangler.MetadataName(named.OriginalDefinition))) f |= TI.ArrayInterface;
+                f |= (ulong)ElementClass(named) << TI.ElementClassShift;
+                return f;
+            }
+            default:
+                return 0;
+        }
+    }
+
+    /// <summary>
+    /// The TypeAttributes bits no other flag answers: from metadata for a type that has it (an IL type's own, a framework type's
+    /// implementation), as the C# compiler writes them for a source type.
+    /// </summary>
+    private ulong MetadataFlags(INamedTypeSymbol type)
+    {
+        var definition = type.OriginalDefinition;
+        System.Reflection.TypeAttributes attributes = 0;
+        if (definition.DeclaringSyntaxReferences.IsEmpty)
+        {
+            if (Il.OwnerOf(definition) is { } il && definition.MetadataToken != 0)
+                attributes = il.Reader.GetTypeDefinition((System.Reflection.Metadata.TypeDefinitionHandle)System.Reflection.Metadata.Ecma335.MetadataTokens.EntityHandle(definition.MetadataToken)).Attributes;
+            else if (definition.ContainingAssembly is { } assembly
+                && Frontend.FrameworkAttributes.TypeAttributesOf(assembly.Name, MetadataFullName(definition)) is { } framework)
+                attributes = framework;
+            else if (definition is { IsValueType: true, TypeKind: not TypeKind.Enum }) attributes = System.Reflection.TypeAttributes.SequentialLayout;
+        }
+        else
+        {
+            if (definition.TypeKind is TypeKind.Class or TypeKind.Struct or TypeKind.Interface && !definition.StaticConstructors.Any(c => !c.IsImplicitlyDeclared))
+                attributes |= System.Reflection.TypeAttributes.BeforeFieldInit;
+            if (definition.IsSerializable) attributes |= System.Reflection.TypeAttributes.Serializable;
+            if (definition.TypeKind == TypeKind.Struct) attributes |= System.Reflection.TypeAttributes.SequentialLayout;
+            foreach (var attribute in definition.GetAttributes())
+                switch (attribute.AttributeClass?.ToDisplayString())
+                {
+                    case "System.Runtime.InteropServices.StructLayoutAttribute" when attribute.ConstructorArguments is [{ Value: { } kind }]:
+                        attributes &= ~System.Reflection.TypeAttributes.LayoutMask;
+                        attributes |= Convert.ToInt32(kind, System.Globalization.CultureInfo.InvariantCulture) switch
+                        {
+                            0 => System.Reflection.TypeAttributes.SequentialLayout, 2 => System.Reflection.TypeAttributes.ExplicitLayout, _ => 0,
+                        };
+                        attributes |= attribute.NamedArguments.FirstOrDefault(n => n.Key == "CharSet").Value.Value switch
+                        {
+                            3 => System.Reflection.TypeAttributes.UnicodeClass, 4 => System.Reflection.TypeAttributes.AutoClass, _ => 0,
+                        };
+                        break;
+                    case "System.Runtime.CompilerServices.SpecialNameAttribute": attributes |= System.Reflection.TypeAttributes.SpecialName; break;
+                }
+        }
+        return ((attributes & System.Reflection.TypeAttributes.Serializable) != 0 ? TI.MetadataSerializable : 0)
+            | ((attributes & System.Reflection.TypeAttributes.BeforeFieldInit) != 0 ? TI.BeforeFieldInit : 0)
+            | ((attributes & System.Reflection.TypeAttributes.SpecialName) != 0 ? TI.SpecialName : 0)
+            | ((attributes & System.Reflection.TypeAttributes.LayoutMask) switch
+            {
+                System.Reflection.TypeAttributes.SequentialLayout => TI.SequentialLayout,
+                System.Reflection.TypeAttributes.ExplicitLayout => TI.ExplicitLayout,
+                _ => 0UL,
+            })
+            | (ulong)((int)(attributes & System.Reflection.TypeAttributes.StringFormatMask) >> 16) << TI.StringFormatShift;
+    }
+
+    /// <summary>
+    /// Type.IsSerializable (#104), as .NET's: the [Serializable] flag of the type's metadata, or a type that is or derives from System.Enum or
+    /// System.Delegate (every enum and delegate type, which .NET counts as serializable whatever their flags say).
+    /// </summary>
+    private bool IsSerializable(INamedTypeSymbol type)
+    {
+        if (type.IsSerializable) return true;
+        // A framework type bound from a reference assembly: the implementation's flag (Frontend.FrameworkAttributes.IsSerializable).
+        var definition = type.OriginalDefinition;
+        if (definition.DeclaringSyntaxReferences.IsEmpty && definition.ContainingAssembly is { } assembly && Il.OwnerOf(definition) is null
+            && Frontend.FrameworkAttributes.IsSerializable(assembly.Name, MetadataFullName(definition)))
+            return true;
+        for (ITypeSymbol? t = type; t is not null; t = t.BaseType)
+            if (t.SpecialType is SpecialType.System_Enum or SpecialType.System_Delegate) return true;
+        return false;
+    }
+
+    /// <summary>"Ns.Outer+Inner`1": a type's full name as metadata stores it.</summary>
+    private static string MetadataFullName(INamedTypeSymbol type) =>
+        type.ContainingType is { } outer ? MetadataFullName(outer) + "+" + type.MetadataName
+            : type.ContainingNamespace is { IsGlobalNamespace: false } ns ? ns.ToDisplayString() + "." + type.MetadataName : type.MetadataName;
+
+    /// <summary>Primitives that share array storage: int[] and uint[] (and enums over int) are castable to each other.</summary>
+    private static int ElementClass(ITypeSymbol type) =>
+        type is INamedTypeSymbol { TypeKind: TypeKind.Enum, EnumUnderlyingType: { } underlying } ? ElementClass(underlying) : type.SpecialType switch
+        {
+            SpecialType.System_SByte or SpecialType.System_Byte => 1,
+            SpecialType.System_Int16 or SpecialType.System_UInt16 => 2,
+            SpecialType.System_Int32 or SpecialType.System_UInt32 => 3,
+            SpecialType.System_Int64 or SpecialType.System_UInt64 => 4,
+            SpecialType.System_IntPtr or SpecialType.System_UIntPtr => 5,
+            _ => 0,
+        };
+
+    /// <summary>Type.IsVisible: public all the way out, and so are the type arguments.</summary>
+    /// <summary>
+    /// A nested type's accessibility, read from the assembly's own metadata (the binding compilation may see a private nested type as internal).
+    /// </summary>
+    private Accessibility NestedAccessibility(INamedTypeSymbol type)
+    {
+        if (type.DeclaredAccessibility == Accessibility.Internal && Il.OwnerOf(type) is { IsCoreLib: false } owner && type.OriginalDefinition is { } definition)
+            return (owner.AttributesOf(definition) & System.Reflection.TypeAttributes.VisibilityMask) switch
+            {
+                System.Reflection.TypeAttributes.NestedPrivate => Accessibility.Private,
+                System.Reflection.TypeAttributes.NestedFamily => Accessibility.Protected,
+                System.Reflection.TypeAttributes.NestedFamANDAssem => Accessibility.ProtectedAndInternal,
+                _ => Accessibility.Internal,
+            };
+        return type.DeclaredAccessibility;
+    }
+
+    /// <summary>
+    /// Public, as .NET declares it: an implementation's type that the reference pack also defines is bound non-public (Frontend/ImplementationTwin.cs)
+    /// and is the public System.Uri all the same.
+    /// </summary>
+    private static bool IsPublicType(INamedTypeSymbol named) => named.DeclaredAccessibility == Accessibility.Public
+        || (named.ContainingType is null && Frontend.ImplementationTwin.Entries.Count > 0 && Frontend.ImplementationTwin.Serves(Mangler.MetadataName(named.OriginalDefinition)));
+
+    private static bool IsVisible(ITypeSymbol type) => type switch
+    {
+        IArrayTypeSymbol array => IsVisible(array.ElementType),
+        IPointerTypeSymbol pointer => IsVisible(pointer.PointedAtType),
+        ITypeParameterSymbol => true,
+        INamedTypeSymbol named => IsPublicType(named)
+            && (named.ContainingType is null || IsVisible(named.ContainingType.OriginalDefinition))
+            && named.TypeArguments.All(a => a is ITypeParameterSymbol || IsVisible(a)),
+        _ => false,
+    };
+
+    /// <summary>Type arguments of a type and the types it is nested in, outermost first (the CLR's view).</summary>
+    private static List<ITypeSymbol> ChainArguments(INamedTypeSymbol type)
+    {
+        var arguments = new List<ITypeSymbol>();
+        for (var t = type; t is not null; t = t.ContainingType) arguments.InsertRange(0, t.TypeArguments);
+        return arguments;
+    }
+
+    /// <summary>
+    /// A type definition (not constructed). Roslyn's IsDefinition is reference-based, and symbols that
+    /// went through nullable annotations (special types from typeof) are wrappers: compare instead.
+    /// </summary>
+    internal static bool IsDef(INamedTypeSymbol type) => SymbolEqualityComparer.Default.Equals(type, type.OriginalDefinition);
+
+    private static bool IsOpenInstance(ITypeSymbol type) =>
+        TypeSubstitution.IsOpen(type) && !(type is INamedTypeSymbol definition && IsDef(definition))
+        || type is INamedTypeSymbol named && ChainArguments(named).Any(a => a.TypeKind == TypeKind.Error);
+
+    private static bool HasGenericArguments(ITypeSymbol type) => type switch
+    {
+        IArrayTypeSymbol array => HasGenericArguments(array.ElementType),
+        IPointerTypeSymbol pointer => HasGenericArguments(pointer.PointedAtType),
+        INamedTypeSymbol named => ChainArguments(named).Count > 0,
+        _ => true,
+    };
+
+    private static bool IsCoreLibInternal(ITypeSymbol type) => type switch
+    {
+        IArrayTypeSymbol array => IsCoreLibInternal(array.ElementType),
+        IPointerTypeSymbol pointer => IsCoreLibInternal(pointer.PointedAtType),
+        INamedTypeSymbol named => CoreLib.IsCoreLib(named.OriginalDefinition) || named.TypeArguments.Any(IsCoreLibInternal),
+        _ => false,
+    };
+
+    /// <summary>The BCL type a corelib shadow stands for (List&lt;int&gt;.Enumerator for ListImpl&lt;int&gt;.Enumerator).</summary>
+    private ITypeSymbol RealType(ITypeSymbol type)
+    {
+        switch (type)
+        {
+            case IArrayTypeSymbol array:
+                var element = RealType(array.ElementType);
+                return ReferenceEquals(element, array.ElementType) ? array : Compilation.CreateArrayTypeSymbol(element, array.Rank);
+            case IPointerTypeSymbol pointer:
+                var pointed = RealType(pointer.PointedAtType);
+                return ReferenceEquals(pointed, pointer.PointedAtType) ? pointer : Compilation.CreatePointerTypeSymbol(pointed);
+            case INamedTypeSymbol named:
+                // Rebuilding a definition from its own parameters would make it a constructed type.
+                var unmapped = IsDef(named)
+                    ? ((INamedTypeSymbol)CoreLib.Unmap(named)).OriginalDefinition
+                    : (INamedTypeSymbol)CoreLib.Unmap(TypeSubstitution.EraseTupleNames(named, Compilation));
+                if (unmapped.ContainingType is { } outer && CoreLib.IsCoreLib(unmapped.OriginalDefinition)
+                    && RealType(outer) is INamedTypeSymbol realOuter && !ReferenceEquals(realOuter, outer)
+                    && realOuter.GetTypeMembers(unmapped.Name, unmapped.Arity).FirstOrDefault() is { } nested)
+                    return unmapped.Arity > 0 && !IsDef(unmapped) ? nested.Construct([.. unmapped.TypeArguments.Select(RealType)]) : nested;
+                return unmapped;
+            default:
+                return type;
+        }
+    }
+
+    /// <summary>
+    /// Type.FullName: like the method table's name, but generic arguments are assembly-qualified
+    /// ("List`1[[System.Int32, System.Private.CoreLib, ...]]"); null for generic parameters and types
+    /// containing them (except definitions). <paramref name="unknown"/> is set when csharpc can't tell.
+    /// </summary>
+    private string? FullNameOf(ITypeSymbol type, ref bool unknown)
+    {
+        switch (type)
+        {
+            case IArrayTypeSymbol array:
+                return FullNameOf(array.ElementType, ref unknown) is { } e ? e + ArraySuffix(array) : null;
+            case IPointerTypeSymbol pointer:
+                return FullNameOf(pointer.PointedAtType, ref unknown) is { } p ? p + "*" : null;
+            case INamedTypeSymbol named:
+            {
+                var definition = Mangler.MetadataName(named.OriginalDefinition);
+                // A type of a framework slice (ADR 0023) the reference pack doesn't name, such as a private nested type
+                // (SemaphoreSlim+TaskNode): the slice copies CoreLib's types under a namespace prefix, so the name is .NET's without it.
+                // Any other corelib-internal type has no .NET counterpart.
+                // (Mangler.MetadataName already gives the name without the prefix.)
+                if (CoreLib.IsCoreLib(named.OriginalDefinition) && !IsSliceType(named.OriginalDefinition)) unknown = true;
+                var arguments = ChainArguments(named);
+                if (arguments.Count == 0 || IsDef(named)) return definition;
+                if (arguments.Any(TypeSubstitution.IsOpen)) return null;
+                var parts = new List<string>();
+                foreach (var argument in arguments)
+                {
+                    var name = FullNameOf(argument, ref unknown);
+                    var assembly = AssemblyOf(argument);
+                    if (assembly is null) unknown = true;
+                    parts.Add("[" + name + ", " + assembly + "]");
+                }
+                return definition + "[" + string.Join(",", parts) + "]";
+            }
+            default:
+                return null;
+        }
+    }
+
+    private static bool IsSliceType(INamedTypeSymbol type)
+    {
+        while (type.ContainingType is { } outer) type = outer;
+        // Some symbols have no namespace (an error type, a function pointer's signature type): none of them is a slice type.
+        return type.ContainingNamespace is { } ns && ns.ToDisplayString().StartsWith(Frontend.UpstreamSlice.Prefix + ".", StringComparison.Ordinal);
+    }
+
+    private static string ArraySuffix(IArrayTypeSymbol array) =>
+        array.IsSZArray ? "[]" : array.Rank == 1 ? "[*]" : "[" + new string(',', array.Rank - 1) + "]";
+
+    private static string? NamespaceOf(INamedTypeSymbol type)
+    {
+        while (type.ContainingType is { } outer) type = outer;
+        return type.ContainingNamespace is { IsGlobalNamespace: false } ns ? ns.ToDisplayString() : null;
+    }
+
+    /// <summary>
+    /// Type.Assembly.FullName, as .NET reports it at run time; null when csharpc can't tell (then the
+    /// program gets a NotSupportedException instead of a wrong answer).
+    /// </summary>
+    internal string? AssemblyOf(ITypeSymbol type)
+    {
+        switch (type)
+        {
+            case IArrayTypeSymbol array: return AssemblyOf(array.ElementType);
+            case IPointerTypeSymbol pointer: return AssemblyOf(pointer.PointedAtType);
+            case ITypeParameterSymbol parameter:
+                return parameter.ContainingType is { } owner ? AssemblyOf(owner) : null;
+            case INamedTypeSymbol named:
+            {
+                var definition = RealType(named.OriginalDefinition) is INamedTypeSymbol real ? real.OriginalDefinition : named.OriginalDefinition;
+                // A type of the upstream slice is CoreLib's own, cut out of System.Private.CoreLib (EventSource's manifest builder asks an internal
+                // event source such as RuntimeEventSource for its assembly, #455).
+                if (IsSliceType(definition) && !SymbolEqualityComparer.Default.Equals(definition, Compilation.GetSpecialType(SpecialType.System_Object)))
+                    return AssemblyOf(Compilation.GetSpecialType(SpecialType.System_Object));
+                if (CoreLib.IsCoreLib(definition)) return null;
+                var assembly = definition.ContainingAssembly;
+                if (assembly is null) return null;
+                if (SymbolEqualityComparer.Default.Equals(assembly, Compilation.Assembly)) return ProgramAssemblyName(definition);
+                if (Il.Contains(assembly)) return assembly.Identity.GetDisplayName();
+                // A reference assembly: follow the shared framework's type forwards (List<T> is in
+                // System.Collections.dll's reference assembly but System.Private.CoreLib at run time).
+                var top = definition;
+                while (top.ContainingType is { } outer) top = outer;
+                var ns = top.ContainingNamespace is { IsGlobalNamespace: false } n ? n.ToDisplayString() : "";
+                return SharedFramework.DefiningAssembly(Frontend.TwinReference.OriginalName(assembly.Identity.Name), ns, top.MetadataName);
+            }
+            default:
+                return null;
+        }
+    }
+
+    /// <summary>"name, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null" for the program's own types.</summary>
+    internal string? ProgramAssemblyName(ISymbol? symbol)
+    {
+        if (MainIl is not null) return MainIl.Symbol.Identity.GetDisplayName();
+        var unit = ProgramAssemblies.Count > 1 && symbol?.Locations.FirstOrDefault(l => l.IsInSource)?.SourceTree?.FilePath is { } path
+            ? ProgramAssemblies.FirstOrDefault(a => a.Files.Contains(Path.GetFullPath(path)))
+            : null;
+        unit ??= ProgramAssemblies.FirstOrDefault(a => a.IsRoot);
+        var name = unit?.IsRoot != false ? Compilation.AssemblyName ?? unit?.Name : unit.Name;
+        var version = unit is null ? "1.0.0.0" : unit.Version;
+        if (version == "source")
+        {
+            // No SDK-generated [AssemblyVersion]: the program's own, or 0.0.0.0 (unless it is in another
+            // project of the build, whose attributes this compilation doesn't see).
+            if (unit is { IsRoot: false }) return null;
+            version = Compilation.Assembly.Identity.Version.ToString();
+        }
+        return name is null || version is null ? null : $"{name}, Version={version}, Culture=neutral, PublicKeyToken=null";
+    }
+}

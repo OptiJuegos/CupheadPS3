@@ -1,0 +1,185 @@
+name: Benchmarks
+
+# csharpc vs the .NET JIT vs NativeAOT on a clean hosted runner (benchmarks/run.sh), plus csharpc's
+# executed-instruction counts (benchmarks/instructions.sh), which don't depend on runner noise.
+# Wall-clock numbers vary a few percent between runs; compare engines within one run.
+# Builds csharpc from this commit (not the published tool): the suite measures the tree under test.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1" # Mondays 06:00 UTC
+  push:
+    # Only the branches that exist to measure speed or size: ci/perf*, ci/bench* and the M7 branches
+    # (ci/m7-*, docs/20-status.md). Any other ci/** branch is a correctness or flake-hunting branch;
+    # its push touches src and used to start two 120-minute benchmark jobs nobody read. Dispatch the
+    # workflow (or name the branch ci/bench-<topic>) to measure one of those. A push still has to
+    # touch src, benchmarks, or this file. main is not here: a merge to main used to start two 120-minute
+    # jobs that competed with the merge-bar jobs of every open PR; the weekly schedule above measures main.
+    branches: ["ci/perf*", "ci/bench*", "ci/m7-*"]
+    paths: ["src/**", "benchmarks/**", ".github/workflows/bench.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: 1
+  DOTNET_NOLOGO: 1
+
+jobs:
+  # Split into three parallel jobs per architecture so every job finishes well inside its limit (#590).
+  # After StringBuilder flipped to the framework's IL (fba19a51), sbops hits .NET's quadratic
+  # StringBuilder.Replace (~220-275 s per run across all four engines), so RUNS=5 benchmarks/run.sh
+  # alone takes ~86-115 min, instructions.sh takes ~20 min per mode on x86-64, and the concurrent-marking
+  # pass takes ~60-75 min. Running all five steps in one 120-minute job cancelled every weekly run.
+  bench:
+    name: bench (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86-64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          os: linux
+
+      - name: Install NativeAOT and timing prerequisites
+        run: sudo timeout 600 apt-get install -y zlib1g-dev time
+
+      - name: Runner
+        run: |
+          {
+            echo "## ${{ matrix.arch }} runner"
+            echo '```'
+            lscpu | grep -E 'Model name|^CPU\(s\)|Thread|MHz' || true
+            free -h | head -2
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Throughput, size and compile time (best of 5)
+        run: |
+          RUNS=5 benchmarks/run.sh | tee bench.md
+          { echo "## Throughput, size, compile time (${{ matrix.arch }})"; cat bench.md; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: GC throughput, pauses and RSS
+        run: |
+          GC_BENCH_RUNS=3 benchmarks/gc/gc.sh | tee gc.md
+          { echo "## GC latency (${{ matrix.arch }})"; cat gc.md; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bench-${{ matrix.arch }}
+          path: |
+            bench.md
+            gc.md
+          if-no-files-found: ignore
+
+  instructions:
+    name: instructions (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86-64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          os: linux
+
+      - name: Install valgrind
+        run: sudo timeout 600 apt-get install -y valgrind
+
+      - name: Executed instructions (deterministic)
+        run: |
+          benchmarks/instructions.sh | tee instructions.md
+          { echo "## Executed instructions, csharpc -O2 (${{ matrix.arch }})"; cat instructions.md; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Executed instructions with the concurrent marker's barrier (docs/adr/0020)
+        run: |
+          CSHARPC_GC_CONCURRENT=1 benchmarks/instructions.sh | tee instructions-concurrent.md
+          { echo "## Executed instructions, csharpc -O2 --gc-concurrent (${{ matrix.arch }})"; cat instructions-concurrent.md; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bench-instructions-${{ matrix.arch }}
+          path: |
+            instructions.md
+            instructions-concurrent.md
+          if-no-files-found: ignore
+
+  bench-concurrent:
+    name: bench-concurrent (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86-64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          os: linux
+
+      - name: Install NativeAOT and timing prerequisites
+        run: sudo timeout 600 apt-get install -y zlib1g-dev time
+
+      - name: Runner
+        run: |
+          {
+            echo "## ${{ matrix.arch }} runner"
+            echo '```'
+            lscpu | grep -E 'Model name|^CPU\(s\)|Thread|MHz' || true
+            free -h | head -2
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Throughput and GC latency with concurrent marking (--gc-concurrent, docs/adr/0020)
+        run: |
+          CSHARPC_GC_CONCURRENT=1 NO_AOT=1 RUNS=5 benchmarks/run.sh | tee bench-concurrent.md
+          CSHARPC_GC_CONCURRENT=1 GC_BENCH_RUNS=3 benchmarks/gc/gc.sh | tee gc-concurrent.md
+          { echo "## Throughput with --gc-concurrent (${{ matrix.arch }})"; cat bench-concurrent.md;
+            echo "## GC latency with --gc-concurrent (${{ matrix.arch }})"; cat gc-concurrent.md; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bench-concurrent-${{ matrix.arch }}
+          path: |
+            bench-concurrent.md
+            gc-concurrent.md
+          if-no-files-found: ignore

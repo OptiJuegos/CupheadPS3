@@ -1,0 +1,17 @@
+// Sprites/Color/Overlay (the HUD's cards): the colour overlaid on the texel, both halves chosen by the
+// texel's red, premultiplied.
+void main(
+    float4 v_color : COLOR0,
+    float2 v_uv : TEXCOORD0,
+    float4 v_blend : TEXCOORD1,
+    uniform sampler2D tex : TEXUNIT0,
+    out float4 o_color : COLOR)
+{
+    float4 t = tex2D(tex, v_uv);
+    float4 c = v_color * v_blend;
+    float3 lo = 2.0 * t.rgb * c.rgb;
+    float3 hi = 1.0 - 2.0 * (1.0 - t.rgb) * (1.0 - c.rgb);
+    float3 rgb = lerp(lo, hi, step(0.5, t.r));
+    float a = t.a * c.a;
+    o_color = float4(rgb * a, a);
+}

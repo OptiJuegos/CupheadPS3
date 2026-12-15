@@ -1,0 +1,23 @@
+# Game data and every build product: converted GameData, translated player, objects, ELFs, PKGs.
+/work/
+
+# Toolchains (PS3 SDK, LLVM, w2c2, wasi-sdk): downloaded, not versioned.
+/tools/
+
+# Local archives and binaries.
+*.zip
+*.dll
+*.pkg
+*.elf
+*.o
+
+# Python and .NET build output.
+__pycache__/
+bin/
+obj/
+
+# Local agent state.
+/.claude/
+
+# Local w2c2 audit build output.
+/src/spire360/audit-w2c2/

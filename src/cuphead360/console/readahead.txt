@@ -1,0 +1,63 @@
+# The warm start: the levels whose learned list's own art (not the player's) is read under the loading screen, its room
+# from the scene before's pages, before they play (console/ch360_imports.c warm_scene, console/xsdk/main.cpp
+# Renderer::warm). Chosen by
+# tools/readahead_sim.py: each level's traced play (work/leveltex) replayed through the console's texture memory at 170, 190
+# and 210 MB of room, with the console's learned lists; a level is named only if no room size had more frames over
+# 8 ms late than without (nor 2% more waiting). The numbers: frames over 8 ms late, today's rules -> the warm start.
+# Left out (worse at some size): scene_level_dice_palace_main, scene_level_mouse, scene_level_old_man, scene_level_sally_stage_play, scene_level_train.
+# A readahead.txt next to default.xex adds lines ("warm <scene>", or "nowarm <scene>").
+warm scene_level_airplane  # Airplane at 170/190/210 MB: 47 -> 44, 37 -> 30, 33 -> 25
+warm scene_level_baroness  # Baroness at 170/190/210 MB: 32 -> 23, 30 -> 18, 26 -> 10
+warm scene_level_bee  # Bee at 170/190/210 MB: 15 -> 10, 15 -> 9, 15 -> 9
+warm scene_level_chalice_tutorial  # ChaliceTutorial at 170/190/210 MB: 0 -> 0, 0 -> 0, 0 -> 0
+warm scene_level_chess_bishop  # ChessBishop at 170/190/210 MB: 12 -> 12, 12 -> 12, 12 -> 12
+warm scene_level_chess_knight  # ChessKnight at 170/190/210 MB: 13 -> 13, 13 -> 13, 13 -> 13
+warm scene_level_chess_pawn  # ChessPawn at 170/190/210 MB: 9 -> 1, 9 -> 1, 9 -> 1
+warm scene_level_chess_queen  # ChessQueen at 170/190/210 MB: 15 -> 15, 15 -> 15, 15 -> 15
+warm scene_level_chess_rook  # ChessRook at 170/190/210 MB: 16 -> 16, 16 -> 16, 16 -> 16
+warm scene_level_clown  # Clown at 170/190/210 MB: 19 -> 11, 19 -> 11, 19 -> 11
+warm scene_level_devil  # Devil at 170/190/210 MB: 259 -> 200, 124 -> 105, 73 -> 70
+warm scene_level_dice_palace_booze  # DicePalaceBooze at 170/190/210 MB: 10 -> 4, 10 -> 4, 10 -> 4
+warm scene_level_dice_palace_chips  # DicePalaceChips at 170/190/210 MB: 12 -> 5, 12 -> 5, 12 -> 5
+warm scene_level_dice_palace_cigar  # DicePalaceCigar at 170/190/210 MB: 12 -> 4, 12 -> 4, 12 -> 4
+warm scene_level_dice_palace_domino  # DicePalaceDomino at 170/190/210 MB: 12 -> 6, 12 -> 6, 12 -> 6
+warm scene_level_dice_palace_eight_ball  # DicePalaceEightBall at 170/190/210 MB: 11 -> 6, 11 -> 6, 11 -> 6
+warm scene_level_dice_palace_flying_horse  # DicePalaceFlyingHorse at 170/190/210 MB: 12 -> 12, 12 -> 12, 12 -> 12
+warm scene_level_dice_palace_flying_memory  # DicePalaceFlyingMemory at 170/190/210 MB: 5 -> 0, 5 -> 0, 5 -> 0
+warm scene_level_dice_palace_rabbit  # DicePalaceRabbit at 170/190/210 MB: 11 -> 11, 11 -> 11, 11 -> 11
+warm scene_level_dice_palace_roulette  # DicePalaceRoulette at 170/190/210 MB: 12 -> 5, 12 -> 5, 12 -> 5
+warm scene_level_dragon  # Dragon at 170/190/210 MB: 120 -> 69, 56 -> 39, 26 -> 17
+warm scene_level_flower  # Flower at 170/190/210 MB: 13 -> 8, 13 -> 8, 13 -> 6
+warm scene_level_flying_bird  # FlyingBird at 170/190/210 MB: 18 -> 8, 18 -> 8, 18 -> 7
+warm scene_level_flying_blimp  # FlyingBlimp at 170/190/210 MB: 28 -> 17, 26 -> 14, 24 -> 9
+warm scene_level_flying_cowboy  # FlyingCowboy at 170/190/210 MB: 17 -> 15, 14 -> 13, 13 -> 13
+warm scene_level_flying_genie  # FlyingGenie at 170/190/210 MB: 137 -> 113, 66 -> 54, 25 -> 22
+warm scene_level_flying_mermaid  # FlyingMermaid at 170/190/210 MB: 38 -> 35, 31 -> 27, 29 -> 25
+warm scene_level_frogs  # Frogs at 170/190/210 MB: 25 -> 16, 23 -> 13, 23 -> 12
+warm scene_level_graveyard  # Graveyard at 170/190/210 MB: 29 -> 25, 14 -> 14, 13 -> 13
+warm scene_level_mausoleum  # Mausoleum at 170/190/210 MB: 6 -> 2, 6 -> 2, 6 -> 2
+warm scene_level_pirate  # Pirate at 170/190/210 MB: 77 -> 61, 40 -> 31, 27 -> 18
+warm scene_level_platforming_1_1F  # Platforming_Level_1_1 at 170/190/210 MB: 20 -> 17, 19 -> 15, 19 -> 14
+warm scene_level_platforming_1_2F  # Platforming_Level_1_2 at 170/190/210 MB: 19 -> 15, 18 -> 14, 18 -> 14
+warm scene_level_platforming_2_1F  # Platforming_Level_2_1 at 170/190/210 MB: 22 -> 17, 21 -> 15, 21 -> 15
+warm scene_level_platforming_2_2F  # Platforming_Level_2_2 at 170/190/210 MB: 20 -> 16, 19 -> 13, 19 -> 12
+warm scene_level_platforming_3_1F  # Platforming_Level_3_1 at 170/190/210 MB: 25 -> 23, 16 -> 14, 16 -> 14
+warm scene_level_platforming_3_2F  # Platforming_Level_3_2 at 170/190/210 MB: 56 -> 52, 44 -> 40, 40 -> 36
+warm scene_level_robot  # Robot at 170/190/210 MB: 16 -> 15, 16 -> 12, 14 -> 9
+warm scene_level_rum_runners  # RumRunners at 170/190/210 MB: 14 -> 14, 13 -> 13, 8 -> 8
+warm scene_level_saltbaker  # Saltbaker at 170/190/210 MB: 274 -> 177, 200 -> 131, 120 -> 80
+warm scene_level_shmup_tutorial  # ShmupTutorial at 170/190/210 MB: 0 -> 0, 0 -> 0, 0 -> 0
+warm scene_level_slime  # Slime at 170/190/210 MB: 20 -> 20, 20 -> 20, 20 -> 19
+warm scene_level_snow_cult  # SnowCult at 170/190/210 MB: 23 -> 22, 18 -> 17, 17 -> 10
+warm scene_level_tutorial  # Tutorial at 170/190/210 MB: 0 -> 0, 0 -> 0, 0 -> 0
+warm scene_level_veggies  # Veggies at 170/190/210 MB: 4 -> 3, 4 -> 3, 4 -> 3
+
+# The read-ahead's age in play: "age <scene> <frames>" lets it make room from pages not drawn for that many frames (180
+# otherwise; under the loading screen always 180). In the heaviest levels every recent page was drawn within three
+# seconds: the read-ahead asked in time and waited, held back, until the frame read the page itself (the forty-ninth
+# run: 484 of Glumstone's waits, 341 of Saltbaker's). tools/readahead_sim.py (work/t58/bursts.py --ages; Saltbaker and
+# the Devil with their warm start capped at the 40 MB the console's got), frames over 8 ms late at 170/190/210 MB, age
+# 180 -> 30 (shorter ages gained nothing more; Djimmi unchanged at any age). Only these levels until the user's runs say.
+age scene_level_old_man 30  # Glumstone (no warm start): 51 -> 38, 32 -> 23, 18 -> 13
+age scene_level_saltbaker 30  # Saltbaker: 129 -> 95, 88 -> 78, 70 -> 70
+age scene_level_devil 30  # the Devil: 203 -> 166, 111 -> 83, 74 -> 59

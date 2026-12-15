@@ -1,0 +1,12 @@
+// The alpha masks' write (Cuphead/Sprites/AlphaMask, AlphaMasked's first pass): the sprite's colour, its
+// alpha inverted (the pass blends only alpha in).
+void main(
+    float4 v_color : COLOR0,
+    float2 v_uv : TEXCOORD0,
+    float4 v_blend : TEXCOORD1,
+    uniform sampler2D tex : TEXUNIT0,
+    out float4 o_color : COLOR)
+{
+    float4 c = tex2D(tex, v_uv) * v_color * v_blend;
+    o_color = float4(c.rgb, 1.0 - c.a);
+}

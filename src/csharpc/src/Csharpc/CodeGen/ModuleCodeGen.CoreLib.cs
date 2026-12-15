@@ -1,0 +1,428 @@
+using Csharpc.Llvm;
+using Microsoft.CodeAnalysis;
+
+namespace Csharpc.CodeGen;
+
+/// <summary>
+/// Arrays and strings as BCL interfaces (int[] as IEnumerable&lt;int&gt;/IList&lt;int&gt;, string as
+/// IEnumerable&lt;char&gt;). They share one runtime method table each, so instead of interface maps the
+/// *interface's* identity table carries the implementation: its `interfaces` field points at a slot
+/// table of CsharpcCoreLib.SZArrayHelper&lt;T&gt; static methods (used when the receiver is an array), its
+/// `base` field at CsharpcCoreLib.StringInterfaces methods (receiver is a string); csrt falls back
+/// to them (src/runtime/csrt.c builtin_interface_slots). A static (T[] self, args...) method has the
+/// same ABI as the interface method (ptr this, args...).
+///
+/// Tables are only built for interfaces the program actually converts an array/string to.
+///
+/// Arrays allocated by generated code carry a per-element-type method table ("System.Int32[]",
+/// ModuleCodeGen.Bcl.cs). Those get a real interface map: the requested interfaces their element
+/// type implements (with array covariance for reference elements), so `object is IEnumerable&lt;X&gt;`
+/// checks the element type, and the non-generic IEnumerable/IList, which have to box elements, get
+/// per-element-type tables. The shared tables only serve untagged arrays made by the C runtime.
+/// </summary>
+public sealed partial class ModuleCodeGen
+{
+    private readonly HashSet<INamedTypeSymbol> _arrayInterfaces = new(SymbolEqualityComparer.Default);
+    private readonly HashSet<INamedTypeSymbol> _stringInterfaces = new(SymbolEqualityComparer.Default);
+    private readonly Queue<INamedTypeSymbol> _pendingBuiltinInterfaces = new();
+    private readonly Dictionary<INamedTypeSymbol, LLVMValueRef> _arraySlotTables = new(SymbolEqualityComparer.Default);
+    private readonly Dictionary<INamedTypeSymbol, LLVMValueRef> _stringSlotTables = new(SymbolEqualityComparer.Default);
+
+    /// <summary>_arrayInterfaces in the order they were requested, so array maps are extended incrementally.</summary>
+    private readonly List<INamedTypeSymbol> _arrayInterfaceOrder = [];
+
+    private sealed record TaggedArray(string Name, ITypeSymbol ElementType, LLVMValueRef Global)
+    {
+        public int InterfaceCount { get; set; }
+        public LLVMValueRef Element { get; set; } // csrt_ArrayMethodTable.element
+        /// <summary>The requested interfaces this array implements, and how many of _arrayInterfaceOrder were tested.</summary>
+        public List<INamedTypeSymbol> Implemented { get; } = [];
+        public int InterfacesTested { get; set; }
+    }
+
+    private readonly List<TaggedArray> _taggedArrays = [];
+
+    /// <summary>A rectangular array's method table: its own interface map only has the element-typed IEnumerable.</summary>
+    private sealed record MdArrayTable(string Name, IArrayTypeSymbol Type, Action<LLVMValueRef, int> SetInterfaceMap)
+    {
+        public bool HasMap { get; set; }
+    }
+
+    private readonly List<MdArrayTable> _mdArrays = [];
+    private readonly Dictionary<(INamedTypeSymbol, nint), LLVMValueRef> _elementSlotTables = [];
+
+    /// <summary>Non-generic interfaces of T[] (System.Array) that csharpc implements.</summary>
+    private static bool IsNonGenericArrayInterface(INamedTypeSymbol itf) =>
+        itf.ToDisplayString() is "System.Collections.ICollection" or "System.Collections.IEnumerable" or "System.Collections.IList"
+            or "System.Collections.IStructuralComparable" or "System.Collections.IStructuralEquatable";
+
+    /// <summary>Non-generic interfaces whose members depend on the element type (boxing).</summary>
+    private static bool NeedsElementTable(INamedTypeSymbol itf) =>
+        !itf.IsGenericType && itf.ToDisplayString() is "System.Collections.IEnumerable" or "System.Collections.IList" or "System.Collections.ICollection"
+            or "System.Collections.IStructuralComparable" or "System.Collections.IStructuralEquatable";
+
+    public void RequestArrayInterface(INamedTypeSymbol itf)
+    {
+        if (IsCanonDependent(itf))
+        {
+            if (_currentCaller is not null && SharedGenericsInfo.IsShared(_currentCaller))
+            {
+                if (NeedsInstantiatingArgument(_currentCaller))
+                    NoteSharedMethodArrayInterface(_currentCaller, itf);
+                else if (_currentCaller.ContainingType is { } owner
+                    && SharedGenericsInfo.CanonicalizeArguments(GetLayout(owner).Type) is { } canonicalOwner)
+                    NoteSharedArrayInterface(canonicalOwner, itf);
+            }
+            return;
+        }
+        foreach (var i in (IEnumerable<INamedTypeSymbol>)[itf, .. itf.AllInterfaces])
+            if ((i.IsGenericType ? IsGenericArrayInterface(i) : IsNonGenericArrayInterface(i))
+                && _arrayInterfaces.Add(i))
+            {
+                _arrayInterfaceOrder.Add(i);
+                _pendingBuiltinInterfaces.Enqueue(i);
+                if (s_whyLowered is not null) Console.Error.WriteLine($"array interface {i.ToDisplayString()} (as {itf.ToDisplayString()}) by {_currentCaller?.ToDisplayString() ?? _whyContext}");
+            }
+    }
+
+    private static bool IsGenericArrayInterface(INamedTypeSymbol itf) =>
+        itf.IsGenericType && itf.TypeArguments.Length == 1 && !TypeSubstitution.IsOpen(itf)
+        && s_arrayGenericInterfaces.Contains(itf.OriginalDefinition.ToDisplayString());
+
+    private static readonly HashSet<string> s_arrayGenericInterfaces =
+    [
+        "System.Collections.Generic.IEnumerable<T>", "System.Collections.Generic.ICollection<T>", "System.Collections.Generic.IList<T>",
+        "System.Collections.Generic.IReadOnlyCollection<T>", "System.Collections.Generic.IReadOnlyList<T>",
+    ];
+
+    /// <summary>Per requested interface, once: does every array implement it, and else the (mapped) element type that makes one.</summary>
+    private readonly Dictionary<INamedTypeSymbol, (bool Always, ITypeSymbol? Element)> _arrayInterfaceKinds = new(SymbolEqualityComparer.Default);
+    private readonly Dictionary<ITypeSymbol, ITypeSymbol> _mappedElements = new(SymbolEqualityComparer.Default);
+
+    /// <summary>Does an array with this element type implement the (requested) interface?</summary>
+    private bool ArrayImplements(ITypeSymbol element, INamedTypeSymbol itf)
+    {
+        // Every (array, interface) pair is tested once, and there are millions of them in a Roslyn-sized program:
+        // what depends on the interface alone (its name, its mapped type argument) and on the element alone is computed once.
+        if (!_arrayInterfaceKinds.TryGetValue(itf, out var kind))
+            _arrayInterfaceKinds[itf] = kind = !itf.IsGenericType ? (true, null)
+                : itf.TypeArguments.Length == 1 && s_arrayGenericInterfaces.Contains(itf.OriginalDefinition.ToDisplayString()) ? (false, CoreLib.Map(itf.TypeArguments[0]))
+                : (false, null);
+        if (kind.Always) return true;
+        if (kind.Element is not { } u) return false;
+        // Compare as codegen sees types: List<T> and its corelib shadow are the same element type.
+        if (!_mappedElements.TryGetValue(element, out var mapped)) _mappedElements[element] = mapped = CoreLib.Map(element);
+        element = mapped;
+        if (SymbolEqualityComparer.Default.Equals(element, u)) return true;
+        // Array covariance: string[] is an IList<object>.
+        if (element.IsReferenceType && u.IsReferenceType)
+        {
+            // (#93) Roslyn's conversion classification costs more than every other step here, once per (array, interface) pair. For a
+            // target whose only implicit reference conversions are identity and inheritance (a class, a non-generic or invariant
+            // interface), the answer is whether it is the element, one of its base types or interfaces, or object: a set lookup.
+            if (IsInheritanceOnlyTarget(u) && ReferenceSupertypes(element) is { } supertypes)
+                return supertypes.Contains(u);
+            return Compilation.ClassifyCommonConversion(element, u) is { IsImplicit: true, IsReference: true };
+        }
+        // The CLR's array-element compatibility (ECMA-335 I.8.7.1): enums reduce to their underlying
+        // type and signed/unsigned integers of one size are interchangeable, so a Day[] (enum : int)
+        // is an IEnumerable<int> and an int[] an IList<uint>.
+        return ReducedElementType(element) is { } re && re == ReducedElementType(u);
+    }
+
+    /// <summary>
+    /// A type every implicit reference conversion to which is an identity or inheritance one: a class (classes are never variant), or an
+    /// interface without variant type parameters. Not a variant interface (IEnumerable&lt;object&gt; takes IEnumerable&lt;string&gt;), an
+    /// array (covariance), a delegate (variance) or a type parameter.
+    /// </summary>
+    private static bool IsInheritanceOnlyTarget(ITypeSymbol u) => u is INamedTypeSymbol named && named.TypeKind switch
+    {
+        TypeKind.Class => true,
+        TypeKind.Interface => !named.IsGenericType || named.OriginalDefinition.TypeParameters.All(p => p.Variance == VarianceKind.None),
+        _ => false,
+    };
+
+    private readonly Dictionary<ITypeSymbol, HashSet<ITypeSymbol>?> _referenceSupertypes = new(SymbolEqualityComparer.Default);
+
+    /// <summary>
+    /// The element, its base types, all its interfaces and object: the types an inheritance-only target can be for an implicit reference
+    /// conversion from it. Null for an element whose conversions go further (a type parameter), which keeps the general test.
+    /// </summary>
+    private HashSet<ITypeSymbol>? ReferenceSupertypes(ITypeSymbol element)
+    {
+        if (_referenceSupertypes.TryGetValue(element, out var set)) return set;
+        // An array element converts by array covariance too (string[] is an IList<object>, which string[]'s own interface list does not
+        // name): only a named type keeps to inheritance.
+        if (element is not INamedTypeSymbol) return _referenceSupertypes[element] = null;
+        set = new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default) { element, Compilation.GetSpecialType(SpecialType.System_Object) };
+        for (var t = element.BaseType; t is not null; t = t.BaseType) set.Add(t);
+        foreach (var i in element.AllInterfaces) set.Add(i);
+        return _referenceSupertypes[element] = set;
+    }
+
+    private static string? ReducedElementType(ITypeSymbol type)
+    {
+        if (type is INamedTypeSymbol { TypeKind: TypeKind.Enum, EnumUnderlyingType: { } underlying }) type = underlying;
+        return type.SpecialType switch
+        {
+            SpecialType.System_SByte or SpecialType.System_Byte => "int8",
+            SpecialType.System_Int16 or SpecialType.System_UInt16 => "int16",
+            SpecialType.System_Int32 or SpecialType.System_UInt32 => "int32",
+            SpecialType.System_Int64 or SpecialType.System_UInt64 => "int64",
+            SpecialType.System_IntPtr or SpecialType.System_UIntPtr => "native int",
+            _ => null,
+        };
+    }
+
+    private readonly Dictionary<INamedTypeSymbol, string> _displayNames = new(SymbolEqualityComparer.Default);
+
+    /// <summary>ToDisplayString of an interface, once: an array's interface map is sorted by it every time the array gains an interface.</summary>
+    private string DisplayNameOf(INamedTypeSymbol type)
+    {
+        if (!_displayNames.TryGetValue(type, out var name)) _displayNames[type] = name = type.ToDisplayString();
+        return name;
+    }
+
+    /// <summary>(Re)builds the interface maps of per-element-type array method tables; true if any changed.</summary>
+    private bool RefreshArrayInterfaceMaps()
+    {
+        var changed = false;
+        for (var a = 0; a < _taggedArrays.Count; a++)
+        {
+            var array = _taggedArrays[a];
+            // Both the arrays and the requested interfaces only grow: test each pair once (every round used to
+            // retest all of them, ~100 s of a Roslyn-sized program's lowering).
+            using (Stats.Time("builtin interface tables/array implements"))
+                for (; array.InterfacesTested < _arrayInterfaceOrder.Count; array.InterfacesTested++)
+                    if (ArrayImplements(array.ElementType, _arrayInterfaceOrder[array.InterfacesTested]))
+                        array.Implemented.Add(_arrayInterfaceOrder[array.InterfacesTested]);
+            if (array.Implemented.Count == array.InterfaceCount) continue;
+            List<INamedTypeSymbol> interfaces;
+            using (Stats.Time("builtin interface tables/array map order"))
+                interfaces = array.Implemented.OrderBy(DisplayNameOf, StringComparer.Ordinal).ToList();
+            changed = true;
+            var entryType = Llvm.Struct(Llvm.Ptr, Llvm.Ptr);
+            var entries = interfaces.Select(i => LlvmContext.ConstNamedStruct(entryType, InterfaceMethodTable(i), ArraySlotTable(i, array))).ToArray();
+            var mapInit = LlvmContext.ConstArray(entryType, entries);
+            var map = Module.AddGlobal($"csrt.arraymap.{array.Name}.{interfaces.Count}", Native.LLVMTypeOf(mapInit), mapInit,
+                constant: true, linkage: LLVMLinkage.Private);
+            Native.LLVMSetUnnamedAddress(map, 2);
+            Native.LLVMSetInitializer(array.Global, ArrayMethodTableInit(array, map, interfaces.Count));
+            array.InterfaceCount = interfaces.Count;
+        }
+        // Rectangular arrays used as IEnumerable box their elements (MdArrayHelper<T>); their other
+        // non-generic interfaces only need what the untyped array tables do (csrt.c falls back to them).
+        if (_arrayInterfaces.FirstOrDefault(i => !i.IsGenericType && i.ToDisplayString() == "System.Collections.IEnumerable") is { } enumerable)
+            foreach (var md in _mdArrays)
+            {
+                if (md.HasMap) continue;
+                var element = md.Type.ElementType;
+                var shared = element.IsReferenceType ? Compilation.GetSpecialType(SpecialType.System_Object) : element;
+                if (BuiltinHelper("MdArrayHelper", enumerable, InterfaceSlots(enumerable)[0], shared) is not { } helper) continue;
+                changed = true;
+                md.HasMap = true;
+                var slotsInit = LlvmContext.ConstArray(Llvm.Ptr, [GetFunction(helper).Fn]);
+                var slots = Module.AddGlobal($"csrt.mdarraytbl.{md.Name}", Native.LLVMTypeOf(slotsInit), slotsInit, constant: true, linkage: LLVMLinkage.Private);
+                Native.LLVMSetUnnamedAddress(slots, 2);
+                var entryType = Llvm.Struct(Llvm.Ptr, Llvm.Ptr);
+                var mapInit = LlvmContext.ConstArray(entryType, [LlvmContext.ConstNamedStruct(entryType, InterfaceMethodTable(enumerable), slots)]);
+                var map = Module.AddGlobal($"csrt.mdarraymap.{md.Name}", Native.LLVMTypeOf(mapInit), mapInit, constant: true, linkage: LLVMLinkage.Private);
+                Native.LLVMSetUnnamedAddress(map, 2);
+                md.SetInterfaceMap(map, 1);
+            }
+        return changed;
+    }
+
+    private LLVMValueRef ArraySlotTable(INamedTypeSymbol itf, TaggedArray array)
+    {
+        if (!NeedsElementTable(itf))
+        {
+            if (!_arraySlotTables.TryGetValue(itf, out var shared))
+                _arraySlotTables[itf] = shared = SlotTable(itf, "ATBL", m => ArraySlotHelper(itf, m));
+            return shared;
+        }
+        if (_elementSlotTables.TryGetValue((itf, array.Global.Handle), out var table)) return table;
+        var element = array.ElementType;
+        table = BuiltinSlotTable(itf, $"csrt.arraytbl.{array.Name}.{itf.Name}", LLVMLinkage.Private, m => ElementHelper(itf, m, element));
+        return _elementSlotTables[(itf, array.Global.Handle)] = table;
+    }
+
+    public void RequestStringInterface(INamedTypeSymbol itf)
+    {
+        // Generic interfaces (IEnumerable<char> ...) and IConvertible have corelib helpers (StringInterfaces).
+        foreach (var i in (IEnumerable<INamedTypeSymbol>)[itf, .. itf.AllInterfaces])
+            if ((i.IsGenericType || i.ToDisplayString() == "System.IConvertible") && _stringInterfaces.Add(i)) _pendingBuiltinInterfaces.Enqueue(i);
+    }
+
+    /// <summary>Corelib helper implementing <paramref name="member"/> of <paramref name="itf"/> for arrays, if any.</summary>
+    public IMethodSymbol? ArrayInterfaceHelper(INamedTypeSymbol itf, IMethodSymbol member) =>
+        BuiltinHelper("SZArrayHelper", itf, member, itf.TypeArguments.FirstOrDefault());
+
+    /// <summary>
+    /// The helper in a generic array interface's slot table (IList&lt;U&gt;, ICollection&lt;U&gt;, IReadOnlyList&lt;U&gt;,
+    /// ...). For a reference type U the elements are pointers, so SZArrayHelper&lt;object&gt;'s member does the
+    /// same thing with the same ABI and one copy serves every U — Contains/IndexOf included, since .NET
+    /// compares reference-type elements there with Equals(object) (CoreCLR's shared __Canon code), not
+    /// IEquatable&lt;U&gt;. GetEnumerator stays per U: its result must be an IEnumerator&lt;U&gt;. Only slot
+    /// tables share: a direct call is typed by the helper's U-typed signature.
+    /// </summary>
+    private IMethodSymbol? ArraySlotHelper(INamedTypeSymbol itf, IMethodSymbol member)
+    {
+        if (itf.TypeArguments.FirstOrDefault() is { IsReferenceType: true } element && !TypeSubstitution.IsOpen(element)
+            && member.Name != "GetEnumerator")
+            return BuiltinHelper("SZArrayHelper", itf, member, Compilation.GetSpecialType(SpecialType.System_Object));
+        return ArrayInterfaceHelper(itf, member);
+    }
+
+    /// <summary>The helper for a call on an array whose element type is known statically.</summary>
+    public IMethodSymbol? ArrayInterfaceHelper(INamedTypeSymbol itf, IMethodSymbol member, ITypeSymbol element) =>
+        NeedsElementTable(itf) ? ElementHelper(itf, member, element) : ArrayInterfaceHelper(itf, member);
+
+    /// <summary>
+    /// The SZArrayHelper&lt;T&gt; member behind a non-generic interface slot of T[]. A reference-type
+    /// element is a pointer that boxes to itself, so arrays of every reference type share
+    /// SZArrayHelper&lt;object&gt;'s members (one copy instead of one per element type — 561 array types
+    /// in the TechEmpower app). IList's indexer setter shares too: SZArrayHelper&lt;object&gt;'s store into
+    /// a string[] seen as object[] runs the array covariance check, whose ArrayTypeMismatchException it
+    /// turns into the same InvalidCastException a typed cast would throw. Not ICollection.CopyTo, which
+    /// must check the destination against the real element type (its typed fast path would accept
+    /// any reference array as an object[]).
+    /// </summary>
+    private IMethodSymbol? ElementHelper(INamedTypeSymbol itf, IMethodSymbol member, ITypeSymbol element)
+    {
+        var typed = (itf.Name, member.Name) is ("ICollection", "CopyTo");
+        var shared = element.IsReferenceType && !typed ? Compilation.GetSpecialType(SpecialType.System_Object) : element;
+        return BuiltinHelper("SZArrayHelper", itf, member, shared);
+    }
+
+    public IMethodSymbol? StringInterfaceHelper(INamedTypeSymbol itf, IMethodSymbol member) =>
+        BuiltinHelper("StringInterfaces", itf, member, null);
+
+    private IMethodSymbol? BuiltinHelper(string helperName, INamedTypeSymbol itf, IMethodSymbol member, ITypeSymbol? elementType)
+    {
+        var helper = CoreLib.TypeNamed(helperName + (elementType is null ? "" : "`1"));
+        if (helper is null) return null;
+        if (elementType is not null) helper = helper.Construct(elementType);
+        var name = itf.MetadataName.Replace("`", "") + "_" + member.Name;
+        return helper.GetMembers(name).OfType<IMethodSymbol>().FirstOrDefault();
+    }
+
+    /// <summary>Builds slot tables for newly requested interfaces; true if anything was emitted.</summary>
+    private bool EmitPendingBuiltinInterfaceTables()
+    {
+        var any = false;
+        using (Stats.Time("builtin interface tables/slot tables"))
+            while (_pendingBuiltinInterfaces.TryDequeue(out var itf))
+            {
+                any = true;
+                if (_arrayInterfaces.Contains(itf) && !_arraySlotTables.ContainsKey(itf))
+                    _arraySlotTables[itf] = SlotTable(itf, "ATBL", m => ArraySlotHelper(itf, m));
+                if (_stringInterfaces.Contains(itf) && !_stringSlotTables.ContainsKey(itf))
+                    _stringSlotTables[itf] = SlotTable(itf, "STBL", m => StringInterfaceHelper(itf, m));
+                RefreshInterfaceTable(itf);
+            }
+        // CreateInstance may need T[] for newly requested IEnumerable<T> / IList<T> element types.
+        using (Stats.Time("builtin interface tables/create-instance arrays")) EnsureCreateInstanceArrays();
+        using (Stats.Time("builtin interface tables/array maps")) return RefreshArrayInterfaceMaps() || any;
+    }
+
+    private LLVMValueRef SlotTable(INamedTypeSymbol itf, string suffix, Func<IMethodSymbol, IMethodSymbol?> helper) =>
+        BuiltinSlotTable(itf, Mangler.TypeSymbol(itf, suffix), LLVMLinkage.Internal, helper);
+
+    /// <summary>
+    /// An array or string slot table: like a class's interface map entry (ModuleCodeGen.VTables.cs), a slot
+    /// gets its helper only once emitted code dispatches through that interface member; the others point
+    /// at csrt_pruned_virtual. Without this every array type the program allocates (a Dictionary's Entry[],
+    /// an interpreter's Instruction[]) carried all ~30 IList/ICollection/IEnumerable helpers.
+    /// </summary>
+    private sealed class PendingBuiltinSlotTable
+    {
+        public required LLVMValueRef Global { get; init; }
+        public required IMethodSymbol?[] Helpers { get; init; }
+        public required string Name { get; init; }
+        public required string? Instantiation { get; init; }
+        public required INamedTypeSymbol Interface { get; init; }
+        public HashSet<int> Requested { get; } = [];
+    }
+
+    private readonly List<PendingBuiltinSlotTable> _builtinSlotTables = [];
+    private readonly Dictionary<INamedTypeSymbol, List<PendingBuiltinSlotTable>> _builtinSlotTablesByInterface = new(SymbolEqualityComparer.Default);
+    private readonly Queue<(PendingBuiltinSlotTable Table, int Slot)> _builtinSlotRequests = new();
+
+    private LLVMValueRef BuiltinSlotTable(INamedTypeSymbol itf, string name, LLVMLinkage linkage, Func<IMethodSymbol, IMethodSymbol?> helper)
+    {
+        var helpers = InterfaceSlots(itf).Select(helper).ToArray();
+        var type = LlvmContext.Array(Llvm.Ptr, (ulong)helpers.Length);
+        var table = new PendingBuiltinSlotTable { Global = Module.AddGlobal(name, type, constant: true, linkage: linkage), Helpers = helpers, Name = name,
+            Instantiation = InterfaceDispatchKey(itf), Interface = itf };
+        Native.LLVMSetUnnamedAddress(table.Global, 2);
+        _builtinSlotTables.Add(table);
+        var definition = itf.OriginalDefinition;
+        if (!_builtinSlotTablesByInterface.TryGetValue(definition, out var tables)) _builtinSlotTablesByInterface[definition] = tables = [];
+        tables.Add(table);
+        if (_dispatchedInterfaceSlots.TryGetValue(definition, out var dispatched))
+            foreach (var dispatch in dispatched)
+                if (DispatchReaches(dispatch, table.Instantiation)) _builtinSlotRequests.Enqueue((table, dispatch.Slot));
+        SetBuiltinSlotTableInitializer(table);
+        return table.Global;
+    }
+
+    /// <summary>Queues the helpers of builtin slot tables for a newly dispatched interface member.</summary>
+    private void NoteBuiltinInterfaceDispatch(INamedTypeSymbol definition, (int Slot, string? Instantiation) dispatch)
+    {
+        if (_builtinSlotTablesByInterface.TryGetValue(definition, out var tables))
+            foreach (var table in tables)
+                if (DispatchReaches(dispatch, table.Instantiation)) _builtinSlotRequests.Enqueue((table, dispatch.Slot));
+    }
+
+    /// <summary>Declares (queues the lowering of) the helpers of dispatched builtin slots; true when anything was requested.</summary>
+    private bool RequestDispatchedBuiltinSlots()
+    {
+        var requested = false;
+        while (_builtinSlotRequests.TryDequeue(out var request))
+        {
+            var (table, slot) = request;
+            if (slot >= table.Helpers.Length || table.Helpers[slot] is not { } helper || !table.Requested.Add(slot)) continue;
+            if (s_whyLowered is not null) _whyContext = $"slot of {table.Name}";
+            try { GetFunction(helper); }
+            catch (CompileError error) { Errors.Add(error); }
+            _whyContext = null;
+            requested = true;
+        }
+        return requested;
+    }
+
+    private readonly Dictionary<INamedTypeSymbol, LLVMValueRef> _missingBuiltinSlots = new(SymbolEqualityComparer.Default);
+
+    private LLVMValueRef MissingBuiltinSlot(INamedTypeSymbol itf)
+    {
+        if (_missingBuiltinSlots.TryGetValue(itf, out var stub)) return stub;
+        return _missingBuiltinSlots[itf] = UnsupportedStub($"csharpc.missingslot.{_missingBuiltinSlots.Count}", Llvm.FunctionType(Llvm.Void, []),
+            $"not supported by csharpc yet: calling a member of '{itf.ToDisplayString()}' on a string or an array through the interface");
+    }
+
+    private void SetBuiltinSlotTableInitializer(PendingBuiltinSlotTable table)
+    {
+        var pruned = Runtime("csrt_pruned_virtual", Llvm.Void).Fn;
+        // A member the corelib has no helper for: a call through it ends the program with an explicit diagnostic, never a jump to null.
+        var slots = table.Helpers.Select((h, i) => h is null ? MissingBuiltinSlot(table.Interface)
+            : table.Requested.Contains(i) ? GetFunction(h).Fn : pruned).ToArray();
+        Native.LLVMSetInitializer(table.Global, LlvmContext.ConstArray(Llvm.Ptr, slots));
+    }
+
+    /// <summary>Sets the builtin slot tables' final initializers (at the dispatch fixed point, with the method tables).</summary>
+    private void FinishBuiltinSlotTables()
+    {
+        foreach (var table in _builtinSlotTables) SetBuiltinSlotTableInitializer(table);
+    }
+
+    private void RefreshInterfaceTable(INamedTypeSymbol itf)
+    {
+        var global = InterfaceMethodTable(itf);
+        var init = Llvm.ConstStruct(
+            _stringSlotTables.GetValueOrDefault(itf, LlvmContext.Null(Llvm.Ptr)), CString(Mangler.MetadataName(itf)),
+            Llvm.ConstInt(Llvm.I32, 0), Llvm.ConstInt(Llvm.I32, 2 /* CSRT_MT_INTERFACE */),
+            _arraySlotTables.GetValueOrDefault(itf, LlvmContext.Null(Llvm.Ptr)), Llvm.ConstInt(Llvm.I32, 0), Llvm.ConstInt(Llvm.I32, 0));
+        Native.LLVMSetInitializer(global, init);
+    }
+}
