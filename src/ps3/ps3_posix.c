@@ -27,7 +27,9 @@
 #include <unistd.h>
 
 #include "srt_plat.h"
+#include "ps3_log.h"
 #include "ps3_memory.h"
+#include "ps3_textures.h"
 #include <sys/memory.h>
 
 #if defined(__XSDK__)
@@ -69,6 +71,12 @@ static int srt_errno(int e) {
     }
 }
 
+/* The game thread's time in the drive goes to its frame's costs. */
+static void file_cost(srt_u64 before) {
+    ps3_costs.file_us += (uint32_t)((srt_plat_time_monotonic_ns() - before) / 1000);
+    ++ps3_costs.file_reads;
+}
+
 int srt_plat_open(const char* path, int flags, srt_file** out) {
     int oflags = 0;
     int fd;
@@ -84,7 +92,14 @@ int srt_plat_open(const char* path, int flags, srt_file** out) {
     if (flags & SRT_OPEN_TRUNC) oflags |= O_TRUNC;
     if (flags & SRT_OPEN_EXCL) oflags |= O_EXCL;
     if (flags & SRT_OPEN_APPEND) oflags |= O_APPEND;
-    fd = open(path, oflags, 0644);
+    if (ps3_costs_is_own_thread()) {
+        srt_u64 before = srt_plat_time_monotonic_ns();
+        fd = open(path, oflags, 0644);
+        file_cost(before);
+        ps3_costs_name(ps3_costs.file, path);
+    } else {
+        fd = open(path, oflags, 0644);
+    }
     if (fd < 0) {
         return srt_errno(errno);
     }
@@ -95,6 +110,7 @@ int srt_plat_open(const char* path, int flags, srt_file** out) {
     }
     f->fd = fd;
     *out = f;
+    if (oflags == O_RDONLY) ps3_textures_object_open(path);
     return 0;
 }
 
@@ -105,7 +121,10 @@ int srt_plat_close(srt_file* f) {
 }
 
 int srt_plat_read(srt_file* f, void* buf, size_t len, size_t* done) {
+    int counted = ps3_costs_is_own_thread();
+    srt_u64 before = counted ? srt_plat_time_monotonic_ns() : 0;
     ssize_t r = read(f->fd, buf, len);
+    if (counted) file_cost(before);
     if (r < 0) {
         *done = 0;
         return srt_errno(errno);
@@ -631,6 +650,16 @@ int ps3_memory_map(void* p, size_t n) {
         return SRT_ENOMEM;
     }
     return 0;
+}
+
+void* ps3_memory_alloc_pages(size_t n) {
+    sys_addr_t p = 0;
+    size_t bytes = (n + PS3_PAGE - 1) / PS3_PAGE * PS3_PAGE;
+    return sys_memory_allocate((uint32_t)bytes, SYS_MEMORY_PAGE_SIZE_64K, &p) == 0 ? (void*)(uintptr_t)p : NULL;
+}
+
+void ps3_memory_free_pages(void* p) {
+    if (p != NULL) sys_memory_free((sys_addr_t)(uintptr_t)p);
 }
 
 int ps3_memory_unmap(void* p, size_t n) {

@@ -7,8 +7,10 @@
  * host does: silence only when nothing plays. */
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/event_queue.h>
+#include <sys/ppu_thread.h>
 #include <cell/audio.h>
 #include "ch360_host.h"
 #include "ps3_audio.h"
@@ -20,6 +22,9 @@
 /* Blocks written ahead of the mixer's read position (8 of 16: about 43 ms). */
 #define AUDIO_LOOKAHEAD 8u
 #define AUDIO_WAIT_US (100 * 1000)
+/* Lower runs first. Every pthread starts at 1000 and equal ones don't preempt each other: at that the decoder
+ * or a file reader kept this thread waiting, at times with the mixer held. */
+#define AUDIO_PRIORITY 500
 
 static float audio_ring[AUDIO_RING * 2];
 static volatile unsigned audio_read, audio_write;
@@ -64,7 +69,12 @@ static void audio_fill_block(float* block) {
 }
 
 static void* audio_thread_main(void* arg) {
+    sys_ppu_thread_t self;
+    int rc;
     (void)arg;
+    sys_ppu_thread_get_id(&self);
+    if ((rc = sys_ppu_thread_set_priority(self, AUDIO_PRIORITY)) != CELL_OK)
+        printf("[host] audio thread priority not set: 0x%08x\n", (unsigned)rc);
     for (;;) {
         sys_event_t event;
         unsigned block;

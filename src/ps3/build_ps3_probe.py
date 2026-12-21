@@ -16,11 +16,10 @@ import subprocess
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 SHADERS = HERE / "shaders"
-HOST_SOURCES = ("ps3_headless.c", "ps3_posix.c", "srt_core_ps3.c", "heap_config.c", "ps3_pad.c", "ps3_audio.c", "ps3_passes.c",
-                "ps3_gcm.c", "ps3_vram.c", "ps3_textures.c", "ps3_programs.c", "ps3_render.c", "ps3_heap_census.c")
-# Player units whose CTR-counted loops (mtctr/bdnz) broke the collector's loops at run time (the gc-loops probe).
-# The names follow w2c2's split of the current player: check them again when it is translated anew.
-NO_BRANCH_COUNT = ("m6_player.s0000000023.c", "m6_player.s0000000030.c", "m6_player.s0000000052.c")
+HOST_SOURCES = ("ps3_headless.c", "ps3_posix.c", "srt_core_ps3.c", "heap_config.c", "ps3_log.c", "ps3_pad.c", "ps3_audio.c", "ps3_passes.c",
+                "ps3_gcm.c", "ps3_vram.c", "ps3_texture_io.c", "ps3_textures.c", "ps3_programs.c", "ps3_render.c", "ps3_heap_census.c")
+# CTR-counted loops broke the collector, whose translated functions can move between player units.
+PLAYER_FLAGS = ["-fno-branch-count-reg"]
 
 
 def compile_shaders(sdk, out):
@@ -87,7 +86,7 @@ def main():
         dependency_time = host_time if source in host else shared_time
         if obj.exists() and obj.stat().st_mtime > max(dependency_time, source.stat().st_mtime):
             return obj
-        extra = ["-fno-branch-count-reg"] if source.name in NO_BRANCH_COUNT else []
+        extra = PLAYER_FLAGS if source.parent == player else []
         command = [compiler, *flags, *extra, "-c", source, "-o", obj]
         result = subprocess.run(command, env=env, capture_output=True, text=True, errors="replace")
         if result.returncode:

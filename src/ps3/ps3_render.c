@@ -7,12 +7,14 @@
  * in local memory once the RSX has finished the frame before.
  *
  * Drawn so far: sprites (modes 0, 4 and 7), screen, multiply and overlay (1-3),
- * distance-field text (5), the copy, downsample, seven-tap blur and film grain
- * (11, 12, 13, 17), the colour overlay (19), the multi-pass modes (20-45, ps3_passes)
+ * distance-field text (5), the copy, downsample, seven-tap blur, gamma blur and film grain
+ * (11-14, 17), the colour overlay (19), the multi-pass modes (20-45, ps3_passes)
  * and the sprite masks' stencil. Other modes are logged once and left out. */
 #include <stdio.h>
 #include <string.h>
+#include <sys/sys_time.h>
 #include "ps3_gcm.h"
+#include "ps3_log.h"
 #include "ps3_passes.h"
 #include "ps3_programs.h"
 #include "ps3_render.h"
@@ -35,6 +37,7 @@
 #define MODE_COPY 11
 #define MODE_DOWN4 12
 #define MODE_BLUR7 13
+#define MODE_BLUR7G 14
 #define MODE_GRAIN 17
 #define MODE_COLOROVERLAY 19
 /* The blits (11-18) replace their target. */
@@ -113,6 +116,8 @@ static int render_program_for(unsigned mode) {
         return PS3_PROG_DOWN4;
     case MODE_BLUR7:
         return PS3_PROG_BLUR7;
+    case MODE_BLUR7G:
+        return PS3_PROG_BLUR7G;
     case MODE_COLOROVERLAY:
         return PS3_PROG_COLOROVERLAY;
     case MODE_GRAIN:
@@ -355,10 +360,12 @@ void ps3_render_frame(const ch360_frame* f) {
     unsigned vertex_count = f->vertex_count, v;
     unsigned cur_target = 0;
     int in_target = 0, skip_target = 0, screen_begun = 0;
+    uint64_t started = sys_time_get_system_time();
     if (!render_ready) return;
     /* The ring and the textures may be written once the frames before are done with them. */
     ps3_gcm_wait_idle();
-    ps3_textures_frame();
+    ps3_costs.rsx_us += (uint32_t)(sys_time_get_system_time() - started);
+    ps3_textures_frame(f->loading != 0);
     if ((size_t)vertex_count * sizeof(ch360_vertex) > RENDER_RING_BYTES) {
         printf("[render] %u vertices are more than the ring holds; the items past it are left out\n", vertex_count);
         vertex_count = RENDER_RING_BYTES / sizeof(ch360_vertex);
@@ -388,5 +395,6 @@ void ps3_render_frame(const ch360_frame* f) {
     ++render_frames;
     render_save_if_asked();
     ps3_gcm_present();
+    ps3_costs.draw_us += (uint32_t)(sys_time_get_system_time() - started);
     if (render_frames == 1) printf("[render] first frame submitted: %u views, %u items\n", f->view_count, f->item_count);
 }

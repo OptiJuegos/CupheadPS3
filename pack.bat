@@ -3,8 +3,10 @@ rem Packs an already linked ELF as an installable PKG for real hardware (HEN/CFW
 rem
 rem   pack.bat                  work\pkg\Cuphead-PS3-full.pkg from build.bat's last ELF, GameData inside
 rem   pack.bat lite             work\pkg\Cuphead-PS3-lite.pkg, the EBOOT only (GameData goes over FTP to
-rem                             /dev_hdd0/game/CUPH00001/USRDIR/GameData)
-rem   pack.bat full ELF         the same from another ELF (full or lite), such as a native link's cuphead-ppu.elf
+rem                             /dev_hdd0/game/CUPH00001/USRDIR/GameData, with
+rem                             work\pkg\packs instead of its ctex and audio folders)
+rem   pack.bat update           work\pkg\Cuphead-PS3-update.pkg, the EBOOT and the packs, over an installed 1.0
+rem   pack.bat full ELF         the same from another ELF (full, lite or update), such as a native link's cuphead-ppu.elf
 rem
 rem Needs Python 3 on PATH with the cryptography package (pip install cryptography).
 setlocal
@@ -15,6 +17,7 @@ set "ELF=%ROOT%work\ps3-probe\ps3-test64\cuphead-ps3-test64-pkg.elf"
 if not "%~2"=="" set "ELF=%~f2"
 set "DATA_SWITCH=-WithData"
 if /i "%~1"=="lite" set "DATA_SWITCH="
+if /i "%~1"=="update" set "DATA_SWITCH=-Update"
 
 if not exist "%ELF%" (
     echo No ELF at %ELF%: run build.bat first, or pass one.

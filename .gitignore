@@ -6,6 +6,7 @@
 
 # Local archives and binaries.
 *.zip
+*.exe
 *.dll
 *.pkg
 *.elf
@@ -21,3 +22,13 @@ obj/
 
 # Local w2c2 audit build output.
 /src/spire360/audit-w2c2/
+/src/csharpc/src/Csharpc/corelib/work/
+
+# Local logs and captured texture access traces.
+*.log
+/learned/
+/scene_level_house_elder_kettle.txt
+/[Dd][Oo][Cc][Ss]/env.txt
+/[Dd][Oo][Cc][Ss]/intro-textures.txt
+/[Dd][Oo][Cc][Ss]/level*-audio.txt
+/[Dd][Oo][Cc][Ss]/level*-textures.txt

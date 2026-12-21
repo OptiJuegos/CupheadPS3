@@ -23,7 +23,7 @@ The repository holds no game files. The converted game data comes from your own 
 ## Requirements
 
 - `tools/ps3-sdk-v0.34.0-windows-x86_64`, `tools/w2c2`, `tools/wasi-sdk-29.0-x86_64-windows`, `tools/llvm-18.1.8`.
-- Python 3 with `cryptography` (`pip install cryptography`).
+- Python 3 with `cryptography` and `lz4` (`pip install cryptography lz4`).
 - Converted game data in `work/ps3-probe/ps3-test64/GameData` and the translated player in `work/managed/c`
   (see `src/cuphead360/docs/BUILDING.md`).
 

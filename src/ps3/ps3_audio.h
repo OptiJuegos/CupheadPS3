@@ -11,5 +11,8 @@ void ps3_audio_write_native(const float* lr, int frames);
 void ps3_audio_write_f32le(const unsigned char* f32le, int frames);
 /* Output blocks that found the ring short of a full block. */
 unsigned ps3_audio_underruns(void);
+#ifdef CH360_OGG_STREAM_FILES
+void ch360_ogg_preload_scene(const char* object_name);
+#endif
 
 #endif

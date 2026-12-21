@@ -21,6 +21,9 @@
 #endif
 #define STB_VORBIS_NO_INTEGER_CONVERSION
 #include "third_party/stb_vorbis/stb_vorbis.c"
+#ifdef CH360_OGG_STREAM_FILES
+#include "ps3_memory.h"
+#endif
 
 int srt_mem_ok(U32 ptr, U32 len);
 U8* srt_mem_ptr(U32 ptr);
@@ -54,6 +57,24 @@ static void game_lock(void);        /* the mixer held by the game's thread (the 
 static void game_unlock(void);
 static void conts_forget(U32 kind, U32 id);
 static const char* ogg_root = ".";
+
+#ifdef CH360_OGG_STREAM_FILES
+#define audio_time srt_plat_time_monotonic_ns
+static void audio_slow(const char* stage, srt_u64 elapsed) {
+    srt_u64 us = elapsed / 1000;
+    if (us >= 16000) {
+        char msg[96];
+        int n = sprintf(msg, "[audio] %s_us=%llu\n", stage, (unsigned long long)us);
+        ch360_plat_log(msg, (size_t)n);
+    }
+}
+/* Two hardware threads: spinning would keep one from the thread the mixer's owner waits for. */
+#define mixer_wait() srt_plat_sleep_ns(50000)
+#else
+#define mixer_wait() ((void)0)
+#define audio_time() 0
+#define audio_slow(stage, elapsed) ((void)(elapsed))
+#endif
 
 /* Decoding ahead. A streamed clip's Vorbis decoding ran on the game's thread
  * inside ogg_read: 4.8 ms of each run-and-gun frame and 2-3 ms of the map's
@@ -138,11 +159,43 @@ static void ogg_unlock(U32 h) {
  * sounds (the tenth run's fights opened ~30 files a minute). A scene's load
  * also reads its short clips in ahead (ogg_preload): a clip's first play read
  * it from the drive in the frame. */
+#ifdef CH360_OGG_STREAM_FILES
+enum { CACHE_SLOTS = 512, CACHE_BYTES = 6 * 1024 * 1024 };   /* the PS3's process heap is fixed (heap_config.c) */
+#else
 enum { CACHE_SLOTS = 512, CACHE_BYTES = 8 * 1024 * 1024 };   /* the Frogs' load read 333 short clips ahead (5.5 MB) */
+#endif
 /* Played clips larger than this aren't kept: music and long loops, read off the game's thread anyway
  * (ASYNC_MIN_BYTES), whose bytes kept after a restart pushed the load's short clips out (the player's hit
  * sounds read from the drive at the next first hit). */
 enum { KEEP_PLAYED_MAX = 1024 * 1024 };
+
+/* A clip's compressed bytes. The PS3's music takes pages of its own: in the process heap a few tracks left none for
+ * the next one, nor for a larger draw list. */
+static unsigned char* clip_alloc(size_t size) {
+    unsigned char* data;
+#ifdef CH360_OGG_STREAM_FILES
+    if (size > KEEP_PLAYED_MAX) data = (unsigned char*)ps3_memory_alloc_pages(size);
+    else
+#endif
+    data = (unsigned char*)malloc(size);
+    if (data == NULL) {
+        char msg[96];
+        int n = sprintf(msg, "audio: no memory for a clip of %u KB\n", (unsigned)(size >> 10));
+        ch360_plat_log(msg, (size_t)n);
+    }
+    return data;
+}
+
+static void clip_free(unsigned char* data, size_t size) {
+#ifdef CH360_OGG_STREAM_FILES
+    if (size > KEEP_PLAYED_MAX) {
+        ps3_memory_free_pages(data);
+        return;
+    }
+#endif
+    (void)size;
+    free(data);
+}
 typedef struct ogg_cached {
     unsigned char* data;
     int size, file;
@@ -206,7 +259,7 @@ static void cache_return(int file, unsigned offset) {
 static int cache_put_batch(unsigned char* data, int size, int file, unsigned offset, unsigned batch) {
     int i, slot = -1, kept = 1;
     if (file < 0 || size > CACHE_BYTES / 2 || (batch == 0 && size > KEEP_PLAYED_MAX)) {
-        free(data);
+        clip_free(data, (size_t)size);
         return 0;
     }
     if (cache_lock) srt_mutex_lock(cache_lock);
@@ -280,9 +333,9 @@ static unsigned char* read_packed(const U8* path, U32 len, int* size, int* file,
         *borrowed = 1;
         return data;
     }
-    data = (unsigned char*)malloc(e.size);
+    data = clip_alloc(e.size);
     if (data != NULL && ch360_pack_read(&e, 0, data, e.size) != 0) {
-        free(data);
+        clip_free(data, e.size);
         data = NULL;
     }
     if (data != NULL) {
@@ -320,7 +373,7 @@ static unsigned char* read_whole(const char* path, int* size) {
         srt_plat_close(f);
         return NULL;
     }
-    data = (unsigned char*)malloc((size_t)st.size);
+    data = clip_alloc((size_t)st.size);
     while (data != NULL && got < (size_t)st.size) {
         size_t want = (size_t)st.size - got;
         if (want > 256 * 1024) want = 256 * 1024;
@@ -329,7 +382,7 @@ static unsigned char* read_whole(const char* path, int* size) {
     }
     srt_plat_close(f);
     if (data != NULL && got != (size_t)st.size) {
-        free(data);
+        clip_free(data, (size_t)st.size);
         data = NULL;
     }
     *size = (int)got;
@@ -343,17 +396,103 @@ static unsigned char* read_whole(const char* path, int* size) {
  * decoder and a STREAM_FILE_BUFFER of the file; the decoding-ahead thread does most of its reads. */
 enum { STREAM_FILE_MIN = 256 * 1024, STREAM_FILE_BUFFER = 64 * 1024 };
 
-/* The clip's decoder reading from its file, or NULL to read it whole (short, or not opened). */
-static stb_vorbis* stream_open(const char* path, int* err) {
+/* Return a streaming decoder or the short clip's bytes from the same open file. */
+static stb_vorbis* open_loose(const char* path, unsigned char** data, int* size, int* err, int retry_stream) {
     FILE* f = fopen(path, "rb");
-    long size;
+    long length;
     if (f == NULL) return NULL;
-    if (fseek(f, 0, SEEK_END) != 0 || (size = ftell(f)) < STREAM_FILE_MIN || fseek(f, 0, SEEK_SET) != 0) {
+    if (fseek(f, 0, SEEK_END) != 0 || (length = ftell(f)) <= 0 || fseek(f, 0, SEEK_SET) != 0) {
         fclose(f);
         return NULL;
     }
-    setvbuf(f, NULL, _IOFBF, STREAM_FILE_BUFFER);
-    return stb_vorbis_open_file(f, 1, err, NULL);   /* 1: the decoder closes f, at its close or its failure here */
+    if (length >= STREAM_FILE_MIN) {
+        stb_vorbis* v;
+        setvbuf(f, NULL, _IOFBF, STREAM_FILE_BUFFER);
+        v = stb_vorbis_open_file_section(f, 1, err, NULL, (unsigned)length);
+        if (v == NULL && retry_stream) *data = read_whole(path, size);
+        return v;
+    }
+    *data = (unsigned char*)malloc((size_t)length);
+    if (*data != NULL && fread(*data, 1, (size_t)length, f) != (size_t)length) {
+        free(*data);
+        *data = NULL;
+    }
+    fclose(f);
+    if (*data != NULL) *size = (int)length;
+    return NULL;
+}
+
+enum { SCENE_CLIPS = 4 };
+static struct {
+    char name[256];
+    stb_vorbis* decoder;
+    unsigned char* data;
+    int size;
+} scene_clips[SCENE_CLIPS];
+
+/* Only the player's thread opens these clips or transfers ownership to a voice. */
+void ch360_ogg_preload_scene(const char* object_name) {
+    char path[1024], line[256];
+    FILE* list;
+    size_t length;
+    unsigned i, count = 0;
+    for (i = 0; i < SCENE_CLIPS; ++i) {
+        if (scene_clips[i].decoder) stb_vorbis_close(scene_clips[i].decoder);
+        free(scene_clips[i].data);
+    }
+    memset(scene_clips, 0, sizeof(scene_clips));
+    if (!object_name || audio_pack >= 0) return;   /* the pack's clips are read ahead by ogg_preload */
+    length = strlen(object_name);
+    if (length <= 5 || strcmp(object_name + length - 5, ".chob") != 0) return;
+    if (snprintf(path, sizeof(path), "%s/%.*s-audio.txt", ogg_root, (int)(length - 5), object_name) >= (int)sizeof(path)) return;
+    list = fopen(path, "rb");
+    if (!list) return;
+    while (count < SCENE_CLIPS && fgets(line, sizeof(line), list)) {
+        static const char key_chars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-";
+        size_t len = strcspn(line, "\r\n");
+        int err = 0;
+        if (len == sizeof(line) - 1 && line[len] == '\0') break;
+        line[len] = '\0';
+        if (!len || strspn(line, key_chars) != len) continue;
+        for (i = 0; i < count && strcmp(scene_clips[i].name, line) != 0; ++i) {}
+        if (i != count || snprintf(path, sizeof(path), "%s/GameData/audio/%s.ogg", ogg_root, line) >= (int)sizeof(path)) continue;
+        scene_clips[count].decoder = open_loose(path, &scene_clips[count].data, &scene_clips[count].size, &err, 0);
+        if (!scene_clips[count].decoder && scene_clips[count].data)
+            scene_clips[count].decoder = stb_vorbis_open_memory(scene_clips[count].data, scene_clips[count].size, &err, NULL);
+        if (!scene_clips[count].decoder) {
+            free(scene_clips[count].data);
+            scene_clips[count].data = NULL;
+            scene_clips[count].size = 0;
+            continue;
+        }
+        stb_vorbis_stream_length_in_samples(scene_clips[count].decoder);
+        memcpy(scene_clips[count].name, line, len + 1);
+        ++count;
+    }
+    fclose(list);
+    printf("[audio] %s: %u clips prepared during load\n", object_name, count);
+}
+
+static stb_vorbis* take_scene_clip(const char* path, unsigned char** data, int* size) {
+    const char* name = strstr(path, "/GameData/audio/");
+    unsigned i;
+    size_t len;
+    if (!name) return NULL;
+    name += sizeof("/GameData/audio/") - 1;
+    len = strlen(name);
+    if (len < 5 || strcmp(name + len - 4, ".ogg") != 0) return NULL;
+    len -= 4;
+    for (i = 0; i < SCENE_CLIPS; ++i) {
+        stb_vorbis* decoder = scene_clips[i].decoder;
+        if (!decoder || strlen(scene_clips[i].name) != len || memcmp(scene_clips[i].name, name, len) != 0) continue;
+        *data = scene_clips[i].data;
+        *size = scene_clips[i].size;
+        scene_clips[i].decoder = NULL;
+        scene_clips[i].data = NULL;
+        printf("[audio] level preload used: %s\n", scene_clips[i].name);
+        return decoder;
+    }
+    return NULL;
 }
 #endif
 
@@ -397,7 +536,7 @@ static void info_load(void) {
         if (audio_info == NULL) audio_info_count = 0;
         for (i = 0; audio_info != NULL && i < audio_info_count * 5; i++) audio_info[i] = rd_le(raw + 8 + 4 * i);
     }
-    free(raw);
+    clip_free(raw, (size_t)size);
 }
 
 /* The clip's channels, rate and frames from the table: 1 if it has the clip. */
@@ -481,7 +620,7 @@ static void load_one(int h) {
             int n = sprintf(msg, "audio: a clip read off the game's thread didn't open (read %d, error %d)\n", ok, err);
             ch360_plat_log(msg, (size_t)n);
         }
-        free(o->data);
+        clip_free(o->data, (size_t)o->size);
         o->data = NULL;
         o->close_asked = 0;
         o->seek_asked = 0;
@@ -560,10 +699,13 @@ static int loader_ready(void) {
 
 /* The clip being read: wait for it (what needs its samples now). */
 static void wait_loaded(U32 h) {
+    srt_u64 before;
     if (!oggs[h].loading || loader_state <= 0) return;
+    before = audio_time();
     srt_mutex_lock(load_lock);
     while (oggs[h].loading) srt_cond_wait(load_cond, load_lock);
     srt_mutex_unlock(load_lock);
+    audio_slow("clip_wait", audio_time() - before);
 }
 
 /* A large clip in the pack with its numbers in the table: its handle now, its bytes read on the clip
@@ -584,12 +726,12 @@ static int open_async(int h, const U8* path, U32 len, U32 info) {
         cache_put(data, (int)e.size, e.file, e.offset);
         return 0;
     }
-    data = (unsigned char*)malloc(e.size);
+    data = clip_alloc(e.size);
     if (data == NULL) return 0;
     srt_mutex_lock(load_lock);
     if (load_count == LOAD_QUEUE) {
         srt_mutex_unlock(load_lock);
-        free(data);
+        clip_free(data, e.size);
         return 0;
     }
     ogg_lock((U32)h);
@@ -673,6 +815,7 @@ U32 i5_ch3608_oggX5Fopen(wasmModuleInstance* inst, U32 path, U32 len, U32 info) 
     unsigned char* data;
     int size = 0, err = 0, h, borrowed = 0;
     unsigned length;
+    srt_u64 before;
     stb_vorbis* v;
     stb_vorbis_info vi;
     (void)inst;
@@ -703,7 +846,9 @@ U32 i5_ch3608_oggX5Fopen(wasmModuleInstance* inst, U32 path, U32 len, U32 info) 
     oggs[h].offset = 0;
     if (audio_pack >= 0) {
         if (open_async(h, srt_mem_ptr(path), len, info)) return (U32)h;
+        before = audio_time();
         data = read_packed(srt_mem_ptr(path), len, &size, &oggs[h].file, &oggs[h].offset, &borrowed);
+        audio_slow("packed_clip", audio_time() - before);
         if (data == NULL) return (U32)-1;
         goto opened;
     }
@@ -723,15 +868,23 @@ U32 i5_ch3608_oggX5Fopen(wasmModuleInstance* inst, U32 path, U32 len, U32 info) 
     }
 #ifdef CH360_OGG_STREAM_FILES
     data = NULL;
-    if ((v = stream_open(full, &err)) != NULL) goto decoding;
-#endif
+    v = take_scene_clip(full, &data, &size);
+    if (v != NULL) goto decoding;
+    before = audio_time();
+    v = open_loose(full, &data, &size, &err, 1);
+    audio_slow(v != NULL ? "stream_open" : "loose_clip", audio_time() - before);
+    if (v != NULL) goto decoding;
+#else
+    before = audio_time();
     data = read_whole(full, &size);
+    audio_slow("loose_clip", audio_time() - before);
+#endif
     if (data == NULL) return (U32)-1;
 opened:
     v = stb_vorbis_open_memory(data, size, &err, NULL);
     if (v == NULL) {
         if (borrowed) cache_return(oggs[h].file, oggs[h].offset);
-        else free(data);
+        else clip_free(data, (size_t)size);
         return (U32)-1;
     }
 #ifdef CH360_OGG_STREAM_FILES
@@ -997,15 +1150,22 @@ static unsigned long long carried_frames;                   /* all the frames ca
  * clip opened or let go), 2 the audio thread carrying the mix on (it never waits: the game's block comes). */
 static volatile int mix_owner;
 static int game_depth, mix_open;   /* the game's thread's hold on it; a mix begun and not ended */
+static srt_u64 mix_started, mixer_lock_wait;
 
 static void game_lock(void) {
-    if (game_depth++ == 0)
-        while (!__sync_bool_compare_and_swap(&mix_owner, 0, 1)) {
-        }
+    if (game_depth++ == 0 && !__sync_bool_compare_and_swap(&mix_owner, 0, 1)) {
+        srt_u64 before = audio_time();
+        while (!__sync_bool_compare_and_swap(&mix_owner, 0, 1)) mixer_wait();
+        mixer_lock_wait = audio_time() - before;
+    }
 }
 
 static void game_unlock(void) {
-    if (game_depth > 0 && --game_depth == 0) __sync_lock_release(&mix_owner);
+    if (game_depth > 0 && --game_depth == 0) {
+        __sync_lock_release(&mix_owner);
+        audio_slow("mixer_lock", mixer_lock_wait);
+        mixer_lock_wait = 0;
+    }
 }
 
 /* A clip let go: the voices carried on with it stop. */
@@ -1104,6 +1264,7 @@ U32 i5_ch3609_mixX5Fbegin(wasmModuleInstance* inst, U32 frames) {
     (void)inst;
     if (mix_open) game_unlock();   /* one begun and never ended */
     game_lock();
+    mix_started = audio_time();
     mix_open = 1;
     cont_next_count = 0;
     mix_frames = frames > MIX_MAX_FRAMES ? MIX_MAX_FRAMES : frames;
@@ -1148,10 +1309,11 @@ static int stream_fill(ch360_ogg* o, U32 f0) {
 /* One voice into dst's samples [start, frames) (the mixer held): kind 1 a decoded clip, 2 a streamed
  * clip's handle, 0 silence (it only moves on). The position *pf0 + *pt steps istep + fstep each sample
  * and is left where it ended; *pstepped counts the samples since the start or the last wrap (*pwrapped
- * then 1, at *pwrap_f0 + *pwrap_t). Returns 1 when a clip that doesn't loop ended. */
+ * then 1, at *pwrap_f0 + *pwrap_t). *pwake is set when the decoding-ahead thread has a ring to fill: the
+ * caller wakes it. Returns 1 when a clip that doesn't loop ended. */
 static U32 mix_one(U32 kind, U32 id, U32 start, U32 frames, U32 loop, U32 total, U32 channels, U32* pf0, float* pt,
                    U32 istep, float fstep, float gl, float gr, float* dst, U32* pstepped, U32* pwrapped, U32* pwrap_f0,
-                   float* pwrap_t) {
+                   float* pwrap_t, int* pwake) {
     const short* pcm = NULL;
     const float k16 = 1.0f / 32767.0f;   /* the decoded clips' samples to the mix's scale */
     ch360_ogg* o = NULL;
@@ -1238,8 +1400,8 @@ static U32 mix_one(U32 kind, U32 id, U32 start, U32 frames, U32 loop, U32 total,
         stepped++;
     }
     if (o != NULL) {
+        if (o->ring != NULL) *pwake = 1;
         ogg_unlock(id);
-        if (o->ring != NULL) ahead_wake();
     }
     *pf0 = f0;
     *pt = t;
@@ -1255,6 +1417,7 @@ static U32 mix_one(U32 kind, U32 id, U32 start, U32 frames, U32 loop, U32 total,
 U32 i5_ch3609_mixX5Fvoice(wasmModuleInstance* inst, U32 key, U32 kind, U32 id, U32 start, U32 frames, U32 loop, U32 total,
                           U32 channels, U32 f0, F32 t, U32 istep, F32 fstep, F32 gl, F32 gr, U32 out) {
     U32 stepped = 0, wrapped = 0, wrap_f0 = 0, ended = 0, k;
+    int wake = 0;
     float wrap_t = 0.0f;
     union { float f; U32 u; } bits;
     U8* res;
@@ -1286,7 +1449,8 @@ U32 i5_ch3609_mixX5Fvoice(wasmModuleInstance* inst, U32 key, U32 kind, U32 id, U
             }
     if (!ended)
         ended = mix_one(kind, id, start, frames, loop, total, channels, &f0, &t, istep, fstep, gl, gr, mix_block, &stepped,
-                        &wrapped, &wrap_f0, &wrap_t);
+                        &wrapped, &wrap_f0, &wrap_t, &wake);
+    if (wake) ahead_wake();
     if (!ended && cont_next_count < CONT_MAX) {
         mix_cont* c = &conts_next[cont_next_count++];
         c->key = key;
@@ -1324,8 +1488,10 @@ void i5_ch3607_mixX5Fend(wasmModuleInstance* inst, U32 frames) {
     cont_count = cont_next_count;
     cont_frames = 0;
     if (mix_open) {
+        srt_u64 elapsed = audio_time() - mix_started;
         mix_open = 0;
         game_unlock();
+        audio_slow("mix", elapsed);
     }
 }
 
@@ -1335,6 +1501,7 @@ void i5_ch3607_mixX5Fend(wasmModuleInstance* inst, U32 frames) {
 int ch360_mix_extend(int frames) {
     static float block[MIX_MAX_FRAMES * 2];
     unsigned k, live = 0;
+    int wake = 0;
     if (frames <= 0 || frames > MIX_MAX_FRAMES || !__sync_bool_compare_and_swap(&mix_owner, 0, 2)) return 0;
     memset(block, 0, (size_t)frames * 2 * sizeof(float));
     for (k = 0; k < cont_count; k++) {
@@ -1349,7 +1516,7 @@ int ch360_mix_extend(int frames) {
             continue;
         }
         c->ended = mix_one(c->kind, c->id, 0, (U32)frames, c->loop, c->total, c->channels, &c->f0, &c->t, c->istep, c->fstep,
-                           c->gl, c->gr, block, &stepped, &wrapped, &wrap_f0, &wrap_t);
+                           c->gl, c->gr, block, &stepped, &wrapped, &wrap_f0, &wrap_t, &wake);
         live++;
     }
     if (live > 0) {
@@ -1358,6 +1525,7 @@ int ch360_mix_extend(int frames) {
         carried_frames += (unsigned)frames;
     }
     __sync_lock_release(&mix_owner);
+    if (wake) ahead_wake();   /* its lock can be slow to come: not while the game's thread may want the mixer */
     return live > 0 ? frames : 0;
 }
 

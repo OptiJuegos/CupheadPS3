@@ -134,7 +134,15 @@ static int draw_grow(void** p, unsigned* cap, unsigned need, size_t size) {
     c = *cap ? *cap : 1024;
     while (c < need) c *= 2;
     b = realloc(*p, (size_t)c * size);
-    if (b == NULL) return 0;
+    if (b == NULL) {
+        static unsigned told;
+        if (told++ < 8) {
+            char msg[96];
+            int n = sprintf(msg, "draw: no memory for a list of %u KB: some of the frame is left out\n", (unsigned)((size_t)c * size >> 10));
+            ch360_plat_log(msg, (size_t)n);
+        }
+        return 0;
+    }
     *p = b;
     *cap = c;
     return 1;

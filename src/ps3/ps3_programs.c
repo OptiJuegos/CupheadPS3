@@ -72,6 +72,7 @@ int ps3_programs_open(void) {
         { PS3_PROG_SPRITE, ps3_shader_sprite_fpo, "sprite" },
         { PS3_PROG_COPY, ps3_shader_copy_fpo, "copy" },
         { PS3_PROG_BLUR7, ps3_shader_blur7_fpo, "blur7" },
+        { PS3_PROG_BLUR7G, ps3_shader_blur7g_fpo, "blur7g" },
         { PS3_PROG_GRAIN, ps3_shader_filmgrain_fpo, "filmgrain" },
         { PS3_PROG_SCREEN, ps3_shader_screen_fpo, "screen" },
         { PS3_PROG_MULTIPLY, ps3_shader_multiply_fpo, "multiply" },

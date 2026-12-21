@@ -17,4 +17,8 @@ int ps3_memory_unmap(void* p, size_t n);
  * *stack_bytes gets its stack size. 0 before such a thread starts. */
 size_t ps3_memory_stack_peak(size_t* stack_bytes);
 
+/* Pages of their own for a large buffer, outside the process heap; NULL without memory. */
+void* ps3_memory_alloc_pages(size_t n);
+void ps3_memory_free_pages(void* p);
+
 #endif

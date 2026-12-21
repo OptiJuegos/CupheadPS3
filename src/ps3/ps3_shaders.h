@@ -7,6 +7,7 @@ extern unsigned char ps3_shader_ch360_vpo[];
 extern unsigned char ps3_shader_sprite_fpo[];
 extern unsigned char ps3_shader_copy_fpo[];
 extern unsigned char ps3_shader_blur7_fpo[];
+extern unsigned char ps3_shader_blur7g_fpo[];
 extern unsigned char ps3_shader_filmgrain_fpo[];
 extern unsigned char ps3_shader_screen_fpo[];
 extern unsigned char ps3_shader_multiply_fpo[];

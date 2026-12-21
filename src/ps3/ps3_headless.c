@@ -17,13 +17,16 @@
 #include "ch360_host.h"
 #include <sys/memory.h>
 #include <sys/stat.h>
+#include <sys/sys_time.h>
 #include <sysutil/sysutil.h>
 #include "ps3_audio.h"
 #include "ps3_heap_census.h"
+#include "ps3_log.h"
 #include "ps3_memory.h"
 #include "ps3_pad.h"
 #include "ps3_render.h"
 #include "ps3_textures.h"
+#include "ps3_vram.h"
 
 static long frames_left = 1200, frame_no;
 static unsigned long draw_items, draw_vertices, views_seen, bad_lists, textures_files, textures_pixels;
@@ -32,6 +35,8 @@ static FILE* wav;
 static clock_t started;
 static unsigned long loading_frames;   /* frames marked the loading screen (the console's host draws these again during a hold-up) */
 static unsigned long ahead_frames;     /* the hourglass's frames recorded ahead (not drawn) */
+static int frame_in_play;
+static double log_started;   /* seconds on the system's clock */
 
 /* The XMB's "Quit Game": the frame loop ends and main returns, which the system waits for. */
 static void on_system_event(u64 status, u64 param, void* user) {
@@ -164,7 +169,7 @@ static void memory_watch(void) {
     if (frame_no > 0 && frame_no % 300 == 0) {
         struct mallinfo heap = mallinfo();
         size_t stack_bytes, stack_peak = ps3_memory_stack_peak(&stack_bytes);
-        printf("[host] frame %ld: user memory least free %u KB, linear memory most held %u MB; process heap %u KB in use "
+        ps3_log("[host] frame %ld: user memory least free %u KB, linear memory most held %u MB; process heap %u KB in use "
                "of %u KB taken; guest stack peak %u of %u KB\n", frame_no, least_free_kb, most_held_kb >> 10,
                (unsigned)heap.uordblks >> 10, (unsigned)heap.arena >> 10, (unsigned)(stack_peak >> 10),
                (unsigned)(stack_bytes >> 10));
@@ -172,7 +177,33 @@ static void memory_watch(void) {
     }
 }
 
+/* A play frame the player can feel, and what it was made of: "game" is the rest, the game's own code (the player's
+ * HITCH line splits it). */
+#define STUTTER_US 40000
+static void log_stutter(uint64_t elapsed_us) {
+    const ps3_frame_costs* c = &ps3_costs;
+    ps3_log("[stutter] frame %ld at %.1f s: %.1f ms = game %.1f + drawing %.1f (RSX wait %.1f, %u pages read %.1f, uploads %.1f); "
+            "drive %.1f ms in %u calls; local memory free %u MB%s%s%s%s\n",
+            frame_no, sys_time_get_system_time() / 1e6 - log_started, elapsed_us / 1e3, (elapsed_us - c->draw_us) / 1e3,
+            c->draw_us / 1e3, c->rsx_us / 1e3, c->pages, c->page_us / 1e3, c->upload_us / 1e3, c->file_us / 1e3, c->file_reads,
+            (unsigned)(ps3_vram_free_bytes() >> 20), c->pages ? "; page " : "", c->page, c->file[0] ? "; file " : "", c->file);
+}
+
 int ch360_plat_frame_begin(void) {
+    static uint64_t last_frame_us;
+    static unsigned play_frames, over_33ms, over_50ms;
+    uint64_t now = sys_time_get_system_time();
+    if (last_frame_us && frame_in_play) {
+        uint64_t elapsed = now - last_frame_us;
+        ++play_frames;
+        over_33ms += elapsed > 33333;
+        over_50ms += elapsed > 50000;
+        if (elapsed >= STUTTER_US) log_stutter(elapsed);
+    }
+    if (last_frame_us == 0) ps3_costs_own_thread();
+    memset(&ps3_costs, 0, sizeof(ps3_costs));
+    last_frame_us = now;
+    frame_in_play = 0;
     test_carry();
     if (frame_ms > 0) {
         while ((clock() - frame_start) * 1000 / CLOCKS_PER_SEC < frame_ms) {
@@ -187,10 +218,10 @@ int ch360_plat_frame_begin(void) {
         if (held < least) least = held;
         {
             unsigned fc, fi, ff, fd = ch360_fold_counts(&fc, &fi, &ff);
-            printf("[host] frame %ld: effects over nothing: %u views left out, %u passes made clears, %u sprites left out, in %u frames\n",
+            ps3_log("[host] frame %ld: effects over nothing: %u views left out, %u passes made clears, %u sprites left out, in %u frames\n",
                    frame_no, fd, fc, fi, ff);
         }
-        printf("[host] frame %ld: collector's blocks %u MB, %u MB of linear memory given back: %u of %u MB held (least %u); "
+        ps3_log("[host] frame %ld: collector's blocks %u MB, %u MB of linear memory given back: %u of %u MB held (least %u); "
                "%lu decommits, %lu commits, %u failed\n", frame_no, reserved >> 10, out >> 10, held >> 10, ch360_memory_kb() >> 10,
                least >> 10, gc_decommits, gc_commits, fails);
     }
@@ -198,12 +229,14 @@ int ch360_plat_frame_begin(void) {
         double secs = (double)(clock() - started) / CLOCKS_PER_SEC;
         unsigned am[7];
         ch360_audio_memory(am);
-        printf("[host] frame %ld: %.1f fps; last frame %lu views, %lu items, %lu vertices; textures %lu files, %lu runtime; "
+        ps3_log("[host] frame %ld: %.1f fps; last frame %lu views, %lu items, %lu vertices; textures %lu files, %lu runtime; "
                "audio %.1f s; memory %u MB; bad lists %lu; items off the sprite pages %u; loading-screen frames %lu (%lu recorded ahead); "
                "audio memory: %u clips decoded %u KB (peak %u), compressed %u KB open + %u KB kept, stream buffers %u KB, %u decoders\n",
                frame_no, frame_no / (secs > 0 ? secs : 1), views_seen, draw_items, draw_vertices, textures_files,
                textures_pixels, audio_frames / 48000.0, ch360_memory_kb() / 1024, bad_lists, ch360_remap_misses(), loading_frames, ahead_frames,
                am[0], am[1], am[2], am[3], am[4], am[5], am[6]);
+        ps3_log("[host] frame %ld: play frames=%u over_33ms=%u over_50ms=%u\n", frame_no, play_frames, over_33ms, over_50ms);
+        play_frames = over_33ms = over_50ms = 0;
         fflush(stdout);
     }
     frame_no++;
@@ -223,8 +256,17 @@ void ch360_plat_host_stats(unsigned* out, int n) {
     underruns_seen = ps3_audio_underruns();
 }
 
+/* L3, which the game leaves unused, marks the log where the player felt a stutter. */
+#define PAD_MARK 0x0040
 int ch360_plat_pad(int index, ch360_pad* out) {
-    return ps3_pad_read(index, out);
+    static int marking;
+    int connected = ps3_pad_read(index, out);
+    if (index == 0) {
+        int pressed = connected && (out->buttons & PAD_MARK) != 0;
+        if (pressed && !marking) ps3_log("[mark] frame %ld: the player marked a stutter just before\n", frame_no);
+        marking = pressed;
+    }
+    return connected;
 }
 
 /* CH360_DUMP_DRAW=<file>:<n>: every n-th frame's draw list, as u32 frame, u32 length and the bytes:
@@ -241,6 +283,7 @@ void ch360_plat_draw(const ch360_frame* f) {
         return;
     }
     if (f->loading) ++loading_frames;
+    frame_in_play = !f->loading;
     {   /* CH360_TRACE_LOADING=1: each change of the loading screen's kind (none, hourglass, black, fading, iris) */
         static int trace_loading = -1;
         static unsigned last_kind = 99;
@@ -293,9 +336,10 @@ void ch360_plat_draw(const ch360_frame* f) {
     ps3_render_frame(f);
 }
 
-/* CH360_TRACE_PREFETCH=1: each read-ahead asked for, with the frame (the console's loader reads them). */
+/* CH360_TRACE_PREFETCH=1: each read-ahead asked for, with the frame. */
 static int trace_prefetch = -1;
 void ch360_plat_texture_prefetch(int id, int wanted) {
+    ps3_textures_prefetch(id, wanted ? PS3_TEXTURE_WANTED : PS3_TEXTURE_GUESS);
     if (trace_prefetch < 0) trace_prefetch = getenv("CH360_TRACE_PREFETCH") != NULL;
     if (trace_prefetch && id >= 0 && id < TRACE_IDS)
         printf("PREFETCH frame %ld%s: %s\n", frame_no, wanted ? " wanted" : "", tex_key[id] ? tex_key[id] : "(runtime)");
@@ -369,15 +413,19 @@ void ch360_plat_texture_age(int frames) {
     if (frames > 0) printf("[host] read-ahead age in play: %d frames\n", frames);
 }
 
-/* A scene's first seconds' page (its learned list, read under the hold on the console): traced ("A frame id 3"), and
- * counted (CH360_TRACE_PREFETCH=1 names them). */
+/* A scene's first seconds' pages, from its learned list. */
+#define LOAD_TEXTURE_HOLD_US 4000000
 static unsigned first_asked;
+static uint64_t first_hold_deadline;
 void ch360_plat_texture_first(int id) {
     if (id < 0) {
-        if (first_asked) printf("[host] first seconds' pages asked for: %u\n", first_asked);
+        ps3_textures_reset_prefetch();
+        first_hold_deadline = 0;
+        if (first_asked) ps3_log("[host] first seconds' pages asked for: %u\n", first_asked);
         first_asked = 0;
         return;
     }
+    ps3_textures_prefetch(id, PS3_TEXTURE_FIRST);
     ++first_asked;
     if (trace_prefetch < 0) trace_prefetch = getenv("CH360_TRACE_PREFETCH") != NULL;
     if (trace_prefetch && id < TRACE_IDS) printf("PREFETCH frame %ld first: %s\n", frame_no, tex_key[id] ? tex_key[id] : "(runtime)");
@@ -414,14 +462,21 @@ void ch360_plat_draw_tween(const ch360_frame* f, const float* shifts) {
     }
 }
 
-/* Textures read at once here: none ever pending. */
-int ch360_plat_textures_pending(void) { return 0; }
+/* The boot and level holds wait for the load's pages while the game draws the loading screen. */
+int ch360_plat_textures_pending(void) {
+    int pending = ps3_texture_io_load_pending();
+    uint64_t now;
+    if (!pending) return 0;
+    now = sys_time_get_system_time();
+    if (!first_hold_deadline) first_hold_deadline = now + LOAD_TEXTURE_HOLD_US;
+    return now < first_hold_deadline ? pending : 0;
+}
 void ch360_plat_textures_scene(int begin) {
     if (trace_prefetch < 0) trace_prefetch = getenv("CH360_TRACE_PREFETCH") != NULL;
     if (trace_prefetch) printf("PREFETCH frame %ld: scene read-ahead %s\n", frame_no, begin ? "begins" : "ends");
     if (drawn_trace) fprintf(drawn_trace, "S %ld %d\n", frame_no, begin);
 }
-int ch360_plat_textures_waited(void) { return 0; }
+int ch360_plat_textures_waited(void) { return ch360_plat_textures_pending(); }
 /* -1 without an audio port (the WAV takes what is mixed): the player then mixes each frame's time. */
 int ch360_plat_audio_queued(void) { return ps3_audio_queued(); }
 
@@ -480,8 +535,7 @@ void ch360_plat_audio(const unsigned char* f32le, int frames) {
 }
 
 void ch360_plat_log(const char* text, size_t len) {
-    fwrite(text, 1, len, stdout);
-    fflush(stdout);
+    ps3_log_write(text, len);
 }
 
 static void wav_header(FILE* f, unsigned long frames) {
@@ -548,6 +602,7 @@ int main(int argc, char** argv) {
     int guestc = 0, i, code;
     const char* root = app_root(argc >= 1 ? argv[0] : NULL);
     const char* wav_path = NULL;
+    const char* log_name = NULL;
     unsigned memory_mb = 512;   /* address space: pages are mapped only as the linear memory grows */
     static char* file_argv[ARGS_MAX];
     printf("[host] root %s\n", root);
@@ -560,8 +615,9 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--frames") && i + 1 < argc) frames_left = atol(argv[++i]);
         else if (!strcmp(argv[i], "--memory") && i + 1 < argc) memory_mb = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--audio-out") && i + 1 < argc) wav_path = argv[++i];
+        else if (!strcmp(argv[i], "--log") && i + 1 < argc) log_name = argv[++i];
         else if (!strcmp(argv[i], "--")) { i++; break; }
-        else { fprintf(stderr, "usage: %s [--root DIR] [--frames N] [--memory MB] [--audio-out F] [-- args]\n", argv[0]); return 2; }
+        else { fprintf(stderr, "usage: %s [--root DIR] [--frames N] [--memory MB] [--audio-out F] [--log NAME] [-- args]\n", argv[0]); return 2; }
     }
     if (i < argc) {
         guest[guestc++] = "cuphead360";
@@ -569,6 +625,9 @@ int main(int argc, char** argv) {
     } else {
         for (guestc = 0; guestc < (int)(sizeof(defaults) / sizeof(defaults[0])); guestc++) guest[guestc] = defaults[guestc];
     }
+    log_started = sys_time_get_system_time() / 1e6;
+    if (log_name && ps3_log_open(root, log_name) != 0) printf("[host] no log file: lines go to the TTY\n");
+    ps3_log("[host] build %s %s\n", __DATE__, __TIME__);
     if (wav_path) {
         wav = fopen(wav_path, "wb");
         if (wav) fwrite("\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 1, 44, wav);
@@ -613,12 +672,16 @@ int main(int argc, char** argv) {
     {
         sys_memory_info_t mem;
         if (sys_memory_get_user_memory_size(&mem) == 0)
-            printf("[host] user memory: %u MB of %u MB free before the player starts\n",
+            ps3_log("[host] user memory: %u MB of %u MB free before the player starts\n",
                    (unsigned)(mem.available_user_memory >> 20), (unsigned)(mem.total_user_memory >> 20));
     }
     started = clock();
     /* 1 MB guest stack: its peak was 24 KB over every boss (memory_watch), and the stack comes out of the title's user memory */
     code = ch360_run(root, guestc, guest, memory_mb, 1, -1);
+    ps3_textures_close();
+#ifdef CH360_OGG_STREAM_FILES
+    ch360_ogg_preload_scene(NULL);
+#endif
     if (wav) { wav_header(wav, audio_frames); fclose(wav); }
     if (dump_file) fclose(dump_file);
     ch360_cover_write();
@@ -627,7 +690,8 @@ int main(int argc, char** argv) {
             if (drawn_du[i] > 0 || drawn_dv[i] > 0) fprintf(drawn_trace, "D %d %.1f %.1f\n", i, drawn_du[i], drawn_dv[i]);
         fclose(drawn_trace);
     }
-    printf("[host] exit %d after %ld frames; linear memory %u MB; bad lists %lu\n", code, frame_no, ch360_memory_kb() / 1024,
+    ps3_log("[host] exit %d after %ld frames; linear memory %u MB; bad lists %lu\n", code, frame_no, ch360_memory_kb() / 1024,
            bad_lists);
+    ps3_log_close();
     return code;
 }
