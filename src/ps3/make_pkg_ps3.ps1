@@ -15,7 +15,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $titleId = 'CUPH00001'
-$version = '01.11'   # what the XMB shows as the game's version
+$version = '01.12'   # what the XMB shows as the game's version
 $contentId = "UP0001-$($titleId)_00-0000000000000000"
 $sdkBin = Join-Path $PSScriptRoot '../../tools/ps3-sdk-v0.34.0-windows-x86_64/bin'
 $variant = if ($WithData) { 'full' } elseif ($Update) { 'update' } else { 'lite' }
@@ -25,13 +25,13 @@ $pkg = Join-Path $OutDir "Cuphead-PS3-$variant.pkg"
 
 New-Item -ItemType Directory -Force -Path (Join-Path $usrDir 'save') | Out-Null
 
-& (Join-Path $sdkBin 'sfo.exe') -f --title 'Cuphead' --appid $titleId (Join-Path $sdkBin 'sfo.xml') (Join-Path $stage 'PARAM.SFO')
+& (Join-Path $sdkBin 'sfo.exe') -f --title 'Cuphead OptiProjects V1.1' --appid $titleId (Join-Path $sdkBin 'sfo.xml') (Join-Path $stage 'PARAM.SFO')
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 foreach ($key in 'APP_VER', 'VERSION') {
     & (Join-Path $sdkBin 'sfo.exe') set --out (Join-Path $stage 'PARAM.SFO') (Join-Path $stage 'PARAM.SFO') "$key=$version"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
-Copy-Item -LiteralPath (Join-Path $sdkBin 'ICON0.PNG') -Destination $stage -Force
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'ICON0.PNG') -Destination $stage -Force
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'intro-textures.txt') -Destination $usrDir -Force
 python -B (Join-Path $PSScriptRoot 'make_preload_profiles.py') $GameData $usrDir | Set-Content -LiteralPath (Join-Path $OutDir 'preload-coverage.txt') -Encoding ascii
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

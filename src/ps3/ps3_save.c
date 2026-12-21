@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sys_time.h>
+#include "ps3_log.h"
 #include "ps3_save.h"
 
 #define SAVE_QUEUE 8
@@ -35,7 +36,7 @@ static void save_file(const save_job* j) {
     FILE* f = getenv("CH360_FILE_WRITE_FAILS") ? NULL : fopen(j->path, "wb");   /* the env: the fallback, tested */
     size_t done;
     if (f == NULL) {
-        printf("[host] save: cannot open %s to write: saves go through the game's own writes from now\n", j->path);
+        ps3_log("[host] save: cannot open %s to write: saves go through the game's own writes from now\n", j->path);
         failed = 1;
         return;
     }
@@ -43,11 +44,11 @@ static void save_file(const save_job* j) {
     fclose(f);
     ++written;
     if (done != j->size) {
-        printf("[host] save: %s short, %u of %u bytes written: saves go through the game's own writes from now\n", j->path,
+        ps3_log("[host] save: %s short, %u of %u bytes written: saves go through the game's own writes from now\n", j->path,
                (unsigned)done, (unsigned)j->size);
         failed = 1;
     } else if (written <= 4) {
-        printf("[host] save: %s written off the frame, %u bytes in %.1f ms\n", j->path, (unsigned)done,
+        ps3_log("[host] save: %s written off the frame, %u bytes in %.1f ms\n", j->path, (unsigned)done,
                (double)(sys_time_get_system_time() - t0) / 1000.0);
     }
 }
@@ -81,7 +82,7 @@ static void start_thread(void) {
     pthread_attr_setstacksize(&attr, SAVE_STACK);
     thread_state = pthread_create(&thread, &attr, save_main, NULL) == 0 ? 1 : -1;
     pthread_attr_destroy(&attr);
-    if (thread_state < 0) printf("[host] save: no writer thread: saves are written in the frame\n");
+    if (thread_state < 0) ps3_log("[host] save: no writer thread: saves are written in the frame\n");
 }
 
 int ps3_save_write(const char* path, const void* data, size_t n) {

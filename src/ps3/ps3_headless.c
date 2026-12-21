@@ -25,6 +25,7 @@
 #include "ps3_memory.h"
 #include "ps3_pad.h"
 #include "ps3_render.h"
+#include "ps3_save.h"
 #include "ps3_textures.h"
 #include "ps3_vram.h"
 
@@ -372,18 +373,7 @@ int ch360_plat_memory_commit(void* p, size_t n) {
 }
 #endif
 
-int ch360_plat_file_write(const char* path, const void* data, size_t n) {
-    FILE* f = getenv("CH360_FILE_WRITE_FAILS") ? NULL : fopen(path, "wb");   /* the env: the fallback, tested */
-    int ok;
-    if (f == NULL) {
-        printf("[host] file write: cannot open %s (left to the game)\n", path);
-        return 0;
-    }
-    ok = n == 0 || fwrite(data, 1, n, f) == n;
-    fclose(f);
-    printf("[host] file write: %s, %u bytes%s\n", path, (unsigned)n, ok ? "" : " (short: left to the game)");
-    return ok;
-}
+int ch360_plat_file_write(const char* path, const void* data, size_t n) { return ps3_save_write(path, data, n); }
 
 int ch360_plat_texture_tight(void) {
     static int tight = -1;   /* asked every frame: getenv once */
@@ -509,17 +499,30 @@ void ch360_plat_texture_pixels(int id, int width, int height, const unsigned cha
     }
 }
 
+/* A sample for the WAV: 16-bit, rounded half to even as the managed writer did (Math.Round). */
+static short wav_sample(float f) {
+    f = f < -1.0f ? -1.0f : f > 1.0f ? 1.0f : f;
+    return (short)lrintf(f * 32767.0f);
+}
+
 void ch360_plat_audio_native(const float* lr, int frames) {
     /* Native floats are big-endian here, so they skip the little-endian WAV writer. */
     ps3_audio_write_native(lr, frames);
     audio_frames += (unsigned long)frames;
+    if (wav) {
+        int i;
+        for (i = 0; i < frames * 2; i++) {
+            unsigned short s = (unsigned short)wav_sample(lr[i]);
+            unsigned char le[2] = { (unsigned char)s, (unsigned char)(s >> 8) };
+            fwrite(le, 1, 2, wav);
+        }
+    }
 }
 
 void ch360_plat_audio(const unsigned char* f32le, int frames) {
     ps3_audio_write_f32le(f32le, frames);
     audio_frames += (unsigned long)frames;
     if (wav) {
-        /* 16-bit for the WAV, rounded half to even as the managed writer did (Math.Round) */
         static short pcm[48000 * 2];
         int i;
         for (i = 0; i < frames * 2; i++) {
@@ -527,8 +530,7 @@ void ch360_plat_audio(const unsigned char* f32le, int frames) {
             unsigned u = (unsigned)f32le[4 * i] | ((unsigned)f32le[4 * i + 1] << 8) | ((unsigned)f32le[4 * i + 2] << 16) |
                          ((unsigned)f32le[4 * i + 3] << 24);
             memcpy(&f, &u, 4);
-            f = f < -1.0f ? -1.0f : f > 1.0f ? 1.0f : f;
-            pcm[i] = (short)lrintf(f * 32767.0f);
+            pcm[i] = wav_sample(f);
         }
         fwrite(pcm, 4, (size_t)frames, wav);
     }
@@ -678,6 +680,7 @@ int main(int argc, char** argv) {
     started = clock();
     /* 1 MB guest stack: its peak was 24 KB over every boss (memory_watch), and the stack comes out of the title's user memory */
     code = ch360_run(root, guestc, guest, memory_mb, 1, -1);
+    ps3_save_drain();
     ps3_textures_close();
 #ifdef CH360_OGG_STREAM_FILES
     ch360_ogg_preload_scene(NULL);

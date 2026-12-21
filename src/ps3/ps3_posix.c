@@ -29,6 +29,7 @@
 #include "srt_plat.h"
 #include "ps3_log.h"
 #include "ps3_memory.h"
+#include "ps3_save.h"
 #include "ps3_textures.h"
 #include <sys/memory.h>
 
@@ -92,6 +93,7 @@ int srt_plat_open(const char* path, int flags, srt_file** out) {
     if (flags & SRT_OPEN_TRUNC) oflags |= O_TRUNC;
     if (flags & SRT_OPEN_EXCL) oflags |= O_EXCL;
     if (flags & SRT_OPEN_APPEND) oflags |= O_APPEND;
+    if (ps3_save_path(path)) ps3_save_drain();   /* what the game saved last is what it reads */
     if (ps3_costs_is_own_thread()) {
         srt_u64 before = srt_plat_time_monotonic_ns();
         fd = open(path, oflags, 0644);
@@ -655,7 +657,9 @@ int ps3_memory_map(void* p, size_t n) {
 void* ps3_memory_alloc_pages(size_t n) {
     sys_addr_t p = 0;
     size_t bytes = (n + PS3_PAGE - 1) / PS3_PAGE * PS3_PAGE;
-    return sys_memory_allocate((uint32_t)bytes, SYS_MEMORY_PAGE_SIZE_64K, &p) == 0 ? (void*)(uintptr_t)p : NULL;
+    int rc = sys_memory_allocate((uint32_t)bytes, SYS_MEMORY_PAGE_SIZE_64K, &p);
+    if (rc != 0) ps3_log("[host] no pages for %u KB: 0x%08x\n", (unsigned)(bytes >> 10), (unsigned)rc);
+    return rc == 0 ? (void*)(uintptr_t)p : NULL;
 }
 
 void ps3_memory_free_pages(void* p) {

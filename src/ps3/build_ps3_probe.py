@@ -16,7 +16,7 @@ import subprocess
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 SHADERS = HERE / "shaders"
-HOST_SOURCES = ("ps3_headless.c", "ps3_posix.c", "srt_core_ps3.c", "heap_config.c", "ps3_log.c", "ps3_pad.c", "ps3_audio.c", "ps3_passes.c",
+HOST_SOURCES = ("ps3_headless.c", "ps3_posix.c", "srt_core_ps3.c", "heap_config.c", "ps3_log.c", "ps3_save.c", "ps3_pad.c", "ps3_audio.c", "ps3_passes.c",
                 "ps3_gcm.c", "ps3_vram.c", "ps3_texture_io.c", "ps3_textures.c", "ps3_programs.c", "ps3_render.c", "ps3_heap_census.c")
 # CTR-counted loops broke the collector, whose translated functions can move between player units.
 PLAYER_FLAGS = ["-fno-branch-count-reg"]

@@ -513,8 +513,19 @@ static srt_mutex* load_lock;
 static srt_cond* load_cond;          /* a job queued, or one done */
 static int load_queue[LOAD_QUEUE], load_head, load_count, loader_state;   /* 0 not started, 1 running, -1 failed */
 static ch360_pack_entry load_entry[OGG_MAX];
+static char load_name[OGG_MAX][64];      /* the clip's key, for the log */
+static int load_mixed[OGG_MAX];          /* heard yet */
 static unsigned load_frames[OGG_MAX];   /* the table's length, checked against the decoder's */
 static U32 ogg_seek_locked(ch360_ogg* o, U32 frame);
+
+static void open_audio_pack(void) {
+    char msg[96];
+    int n;
+    if (audio_pack != -2) return;
+    audio_pack = ch360_pack_open(ogg_root, "AUDIO");
+    n = sprintf(msg, "audio: clips from %s\n", audio_pack >= 0 ? "the pack" : "loose files: no AUDIO0.PAK");
+    ch360_plat_log(msg, (size_t)n);
+}
 
 static unsigned rd_le(const unsigned char* p) { return p[0] | (unsigned)p[1] << 8 | (unsigned)p[2] << 16 | (unsigned)p[3] << 24; }
 
@@ -607,9 +618,17 @@ static int read_pieces(int h) {
     return 1;
 }
 
+/* A track's steps, from its open to its first mixed block: music that doesn't sound stops at one of them. */
+static void load_log(int h, const char* step, unsigned value) {
+    char msg[160];
+    int n = sprintf(msg, "audio: track %d %s: %s %u\n", h, load_name[h], step, value);
+    ch360_plat_log(msg, (size_t)n);
+}
+
 /* The clip's bytes read and its decoder opened (or, closed meanwhile, let go). */
 static void load_one(int h) {
     ch360_ogg* o = &oggs[h];
+    srt_u64 before = srt_plat_time_monotonic_ns();
     int err = 0, ok = read_pieces(h);
     stb_vorbis* v = ok ? stb_vorbis_open_memory(o->data, o->size, &err, NULL) : NULL;
     ogg_lock((U32)h);
@@ -646,6 +665,7 @@ static void load_one(int h) {
         o->loading = 0;
     }
     ogg_unlock((U32)h);
+    load_log(h, v == NULL ? "not opened, error" : "opened, ms", v == NULL ? (unsigned)err : (unsigned)((srt_plat_time_monotonic_ns() - before) / 1000000));
     if (o->ring != NULL) ahead_wake();
 }
 
@@ -749,12 +769,15 @@ static int open_async(int h, const U8* path, U32 len, U32 info) {
     oggs[h].loading = 1;
     oggs[h].seek_asked = 0;
     ogg_unlock((U32)h);
+    sprintf(load_name[h], "%.*s", (int)(end - slash < 63 ? end - slash : 63), (const char*)path + slash);
+    load_mixed[h] = 0;
     load_entry[h] = ea;
     load_frames[h] = frames;
     load_queue[(load_head + load_count) % LOAD_QUEUE] = h;
     load_count++;
     srt_cond_broadcast(load_cond);
     srt_mutex_unlock(load_lock);
+    load_log(h, "asked for, KB", e.size >> 10);
     put_u32(srt_mem_ptr(info), channels);
     put_u32(srt_mem_ptr(info) + 4, rate);
     put_u32(srt_mem_ptr(info) + 8, frames);
@@ -772,7 +795,7 @@ void i5_ch36011_oggX5Fpreload(wasmModuleInstance* inst, U32 path, U32 len, U32 b
     const U8* p;
     (void)inst;
     if (len == 0 || len > 1024 || !srt_mem_ok(path, len) || batch == 0) return;
-    if (audio_pack == -2) audio_pack = ch360_pack_open(ogg_root, "AUDIO");
+    open_audio_pack();
     if (audio_pack < 0 || !loader_ready()) return;
     p = srt_mem_ptr(path);
     while (slash > 0 && p[slash - 1] != '/') slash--;
@@ -841,7 +864,8 @@ U32 i5_ch3608_oggX5Fopen(wasmModuleInstance* inst, U32 path, U32 len, U32 info) 
     oggs[h].pcm_owner = -1;
     oggs[h].close_asked = 0;
     oggs[h].borrowed = 0;
-    if (audio_pack == -2) audio_pack = ch360_pack_open(ogg_root, "AUDIO");
+    load_name[h][0] = '\0';
+    open_audio_pack();
     oggs[h].file = -1;
     oggs[h].offset = 0;
     if (audio_pack >= 0) {
@@ -1451,6 +1475,10 @@ U32 i5_ch3609_mixX5Fvoice(wasmModuleInstance* inst, U32 key, U32 kind, U32 id, U
         ended = mix_one(kind, id, start, frames, loop, total, channels, &f0, &t, istep, fstep, gl, gr, mix_block, &stepped,
                         &wrapped, &wrap_f0, &wrap_t, &wake);
     if (wake) ahead_wake();
+    if (kind == 2 && id < OGG_MAX && load_name[id][0] && !load_mixed[id]) {
+        load_mixed[id] = 1;
+        load_log((int)id, "first mixed, gain %", (unsigned)((gl > gr ? gl : gr) * 100.0f));
+    }
     if (!ended && cont_next_count < CONT_MAX) {
         mix_cont* c = &conts_next[cont_next_count++];
         c->key = key;
